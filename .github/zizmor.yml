@@ -2,8 +2,7 @@ rules:
   unpinned-uses:
     config:
       policies:
-        # GitHub and Docker's own actions may follow a major version tag.
+        # GitHub's own actions may follow a major version tag.
         "actions/*": ref-pin
-        "docker/*": ref-pin
         "github/*": ref-pin
         "*": hash-pin
