@@ -1,0 +1,2 @@
+# Every `|` in this crate combines distinct bits, where `^` gives the same result.
+exclude_re = ['replace \| with \^']

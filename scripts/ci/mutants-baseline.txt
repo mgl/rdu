@@ -1,1 +1,169 @@
-# x
+# Mutants that no test catches yet. Shrink this list; do not add to it unless a
+# mutant cannot change behavior. Regenerate from a full run's artifacts with:
+#   scripts/ci/mutants_gate.py --update mutants-*/outcomes.json
+src/delete.rs: replace | with & in open_dir
+src/filter.rs: delete ! in normalize_path
+src/filter.rs: replace + with * in Filters::accepts_mtime
+src/filter.rs: replace + with - in Filters::accepts_mtime
+src/filter.rs: replace Filters::has_dir_filter -> bool with true
+src/filter.rs: replace Filters::has_file_filter -> bool with true
+src/filter.rs: replace Filters::needs_path -> bool with true
+src/filter.rs: replace || with && in Filters::selects_files
+src/format.rs: replace + with * in scale
+src/main.rs: delete ! in Cli::interactive
+src/main.rs: delete ! in Cli::interactive
+src/main.rs: delete ! in analyze
+src/main.rs: delete ! in report_progress
+src/main.rs: delete ! in run
+src/main.rs: replace && with || in Cli::interactive
+src/main.rs: replace && with || in Cli::interactive
+src/main.rs: replace && with || in Cli::interactive
+src/main.rs: replace && with || in Cli::interactive
+src/main.rs: replace + with *
+src/main.rs: replace + with -
+src/main.rs: replace += with *= in report_progress
+src/main.rs: replace += with -= in report_progress
+src/main.rs: replace < with <= in raise_open_file_limit
+src/main.rs: replace < with == in raise_open_file_limit
+src/main.rs: replace < with > in raise_open_file_limit
+src/main.rs: replace Cli::interactive -> bool with false
+src/main.rs: replace raise_open_file_limit with ()
+src/main.rs: replace report_progress with ()
+src/main.rs: replace scan_options -> Options with Default::default()
+src/output.rs: replace > with >= in visit
+src/report.rs: delete match arm Flag::Unreadable in write_dir
+src/report.rs: delete match arm b'\\' in <impl Read for DepthLimited<R>>::read
+src/report.rs: replace != with == in write_dir
+src/report.rs: replace != with == in write_dir
+src/report.rs: replace && with || in write_dir
+src/report.rs: replace > with == in <impl Read for DepthLimited<R>>::read
+src/report.rs: replace > with >= in <impl Read for DepthLimited<R>>::read
+src/scan/mod.rs: delete ! in Progress::enter
+src/scan/mod.rs: delete ! in Walk<'_>::open_node
+src/scan/mod.rs: delete ! in Walk<'_>::open_node
+src/scan/mod.rs: delete match arm FileType::Unknown in Walk<'_>::open_node
+src/scan/mod.rs: replace != with == in Walk<'_>::enter_dir
+src/scan/mod.rs: replace && with || in Walk<'_>::enter_dir
+src/scan/mod.rs: replace && with || in Walk<'_>::open_node
+src/scan/mod.rs: replace && with || in Walk<'_>::open_node
+src/scan/mod.rs: replace && with || in Walk<'_>::open_node
+src/scan/mod.rs: replace && with || in Walk<'_>::open_node
+src/scan/mod.rs: replace && with || in Walk<'_>::resolve_candidate
+src/scan/mod.rs: replace && with || in Walk<'_>::resolve_candidate
+src/scan/mod.rs: replace && with || in run
+src/scan/mod.rs: replace && with || in run_once
+src/scan/mod.rs: replace * with +
+src/scan/mod.rs: replace * with + in file_sizes
+src/scan/mod.rs: replace * with + in file_sizes
+src/scan/mod.rs: replace * with / in file_sizes
+src/scan/mod.rs: replace + with * in Walk<'_>::enter_dir
+src/scan/mod.rs: replace + with * in Walk<'_>::open_node
+src/scan/mod.rs: replace + with - in Walk<'_>::open_node
+src/scan/mod.rs: replace + with - in Walk<'_>::open_node
+src/scan/mod.rs: replace + with - in Walk<'_>::open_node
+src/scan/mod.rs: replace - with + in Walk<'_>::open_node
+src/scan/mod.rs: replace - with + in Walk<'_>::open_node
+src/scan/mod.rs: replace - with + in Walk<'_>::stat_chunk
+src/scan/mod.rs: replace << with >> in device_of
+src/scan/mod.rs: replace == with != in Walk<'_>::enter_dir
+src/scan/mod.rs: replace == with != in Walk<'_>::open_node
+src/scan/mod.rs: replace == with != in Walk<'_>::resolve_candidate
+src/scan/mod.rs: replace == with != in Walk<'_>::resolve_candidate
+src/scan/mod.rs: replace == with != in file_sizes
+src/scan/mod.rs: replace > with < in run
+src/scan/mod.rs: replace > with < in run_once
+src/scan/mod.rs: replace > with == in Walk<'_>::enter_dir
+src/scan/mod.rs: replace > with == in run
+src/scan/mod.rs: replace > with >= in Walk<'_>::enter_dir
+src/scan/mod.rs: replace > with >= in Walk<'_>::resolve_candidate
+src/scan/mod.rs: replace > with >= in file_sizes
+src/scan/mod.rs: replace > with >= in file_sizes
+src/scan/mod.rs: replace > with >= in run
+src/scan/mod.rs: replace > with >= in run_once
+src/scan/mod.rs: replace >= with < in Walk<'_>::open_node
+src/scan/mod.rs: replace Progress::current_dir -> PathBuf with Default::default()
+src/scan/mod.rs: replace Progress::enabled -> bool with false
+src/scan/mod.rs: replace Progress::enabled -> bool with true
+src/scan/mod.rs: replace Progress::enter with ()
+src/scan/mod.rs: replace Progress::reset with ()
+src/scan/mod.rs: replace Walk<'_>::enter_untyped with ()
+src/scan/mod.rs: replace ^ with & in InodeSet::insert
+src/scan/mod.rs: replace ^ with | in InodeSet::insert
+src/scan/mod.rs: replace device_of -> u64 with 0
+src/scan/mod.rs: replace device_of -> u64 with 1
+src/scan/mod.rs: replace match guard aggregate_only with false in Walk<'_>::open_node
+src/scan/mod.rs: replace match guard err.kind() == io::ErrorKind::NotFound with false in Walk<'_>::enter_dir
+src/scan/mod.rs: replace match guard err.kind() == io::ErrorKind::NotFound with false in Walk<'_>::enter_dir
+src/scan/mod.rs: replace match guard err.kind() == io::ErrorKind::NotFound with false in Walk<'_>::resolve_candidate
+src/scan/mod.rs: replace match guard err.kind() == io::ErrorKind::NotFound with true in Walk<'_>::enter_dir
+src/scan/mod.rs: replace match guard err.kind() == io::ErrorKind::NotFound with true in Walk<'_>::resolve_candidate
+src/scan/mod.rs: replace | with & in device_of
+src/scan/mod.rs: replace | with & in file_sizes
+src/scan/mod.rs: replace | with & in open_dir
+src/scan/mod.rs: replace | with & in open_dir
+src/scan/mod.rs: replace |= with &= in Walk<'_>::complete
+src/scan/mod.rs: replace |= with &= in Walk<'_>::complete
+src/scan/mod.rs: replace |= with &= in file_sizes
+src/scan/mod.rs: replace |= with &= in open_dir
+src/scan/pool.rs: delete ! in Pool<T>::has_work
+src/scan/pool.rs: delete ! in Pool<T>::has_work
+src/scan/pool.rs: delete ! in Pool<T>::park
+src/scan/pool.rs: delete ! in Pool<T>::park
+src/scan/pool.rs: replace && with || in Pool<T>::park
+src/scan/pool.rs: replace * with / in Pool<T>::maybe_grow
+src/scan/pool.rs: replace + with * in Pool<T>::find
+src/scan/pool.rs: replace -= with += in Pool<T>::park
+src/scan/pool.rs: replace -= with /= in Pool<T>::park
+src/scan/pool.rs: replace < with == in Pool<T>::maybe_grow
+src/scan/pool.rs: replace < with > in Pool<T>::maybe_grow
+src/scan/pool.rs: replace > with < in Pool<T>::wake_one
+src/scan/pool.rs: replace > with == in Pool<T>::wake_one
+src/scan/pool.rs: replace > with >= in Pool<T>::wake_one
+src/scan/pool.rs: replace Pool<T>::has_work -> bool with false
+src/scan/pool.rs: replace Pool<T>::has_work -> bool with true
+src/scan/pool.rs: replace Pool<T>::park with ()
+src/scan/pool.rs: replace Pool<T>::wake_all with ()
+src/scan/pool.rs: replace Pool<T>::wake_one with ()
+src/scan/pool.rs: replace || with && in Pool<T>::has_work
+src/scan/pool.rs: replace || with && in Pool<T>::maybe_grow
+src/tree.rs: replace > with >= in Dir::finish
+src/tree.rs: replace Flag::as_char -> char with Default::default()
+src/tree.rs: replace || with && in Dir::finish
+src/tui.rs: delete ! in event_loop
+src/tui.rs: delete ! in event_loop
+src/tui.rs: delete match arm KeyCode::Backspace in Model::confirm_key
+src/tui.rs: delete match arm KeyCode::Backspace in Model::filter_key
+src/tui.rs: delete match arm KeyCode::Char('C') in Model::browse_key
+src/tui.rs: delete match arm KeyCode::Char('m') in Model::browse_key
+src/tui.rs: delete match arm KeyCode::Home | KeyCode::Char('g') in Model::browse_key
+src/tui.rs: delete match arm KeyCode::PageDown in Model::browse_key
+src/tui.rs: delete match arm KeyCode::PageDown in Model::confirm_key
+src/tui.rs: delete match arm KeyCode::PageDown in Model::on_key
+src/tui.rs: delete match arm KeyCode::PageUp in Model::browse_key
+src/tui.rs: delete match arm KeyCode::PageUp in Model::confirm_key
+src/tui.rs: delete match arm KeyCode::PageUp in Model::on_key
+src/tui.rs: replace && with || in Model::on_key
+src/tui.rs: replace && with || in event_loop
+src/tui.rs: replace && with || in event_loop
+src/tui.rs: replace + with * in Model::browse_key
+src/tui.rs: replace + with * in overlay_scrolled
+src/tui.rs: replace + with - in Model::browse_key
+src/tui.rs: replace / with % in overlay_scrolled
+src/tui.rs: replace / with % in overlay_scrolled
+src/tui.rs: replace < with <= in Model::confirm_key
+src/tui.rs: replace == with != in event_loop
+src/tui.rs: replace == with != in header
+src/tui.rs: replace > with >= in footer
+src/tui.rs: replace Model::set_apparent with ()
+src/tui.rs: replace event_loop -> io::Result<()> with Ok(())
+src/tui.rs: replace leave -> io::Result<()> with Ok(())
+src/tui.rs: replace match guard !key .modifiers .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) with true in Model::filter_key
+src/tui.rs: replace match guard !key.modifiers.contains(KeyModifiers::CONTROL) with true in Model::confirm_key
+src/tui.rs: replace match guard batch.len() > 0 with true in footer
+src/tui.rs: replace match guard key.modifiers.contains(KeyModifiers::CONTROL) with false in Model::browse_key
+src/tui.rs: replace match guard key.modifiers.contains(KeyModifiers::CONTROL) with false in Model::confirm_key
+src/tui.rs: replace match guard key.modifiers.contains(KeyModifiers::CONTROL) with true in Model::browse_key
+src/tui.rs: replace match guard key.modifiers.contains(KeyModifiers::CONTROL) with true in Model::confirm_key
+src/tui.rs: replace run -> io::Result<Flag> with Ok(Default::default())
+src/tui.rs: replace | with & in Model::filter_key
+src/tui.rs: replace || with && in event_loop

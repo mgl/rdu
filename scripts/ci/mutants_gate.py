@@ -18,7 +18,7 @@ BASELINE = os.path.join(os.path.dirname(__file__), "mutants-baseline.txt")
 HEADER = """\
 # Mutants that no test catches yet. Shrink this list; do not add to it unless a
 # mutant cannot change behavior. Regenerate from a full run's artifacts with:
-#   scripts/ci/mutants_gate.py --update mutants-*/mutants.out/outcomes.json
+#   scripts/ci/mutants_gate.py --update mutants-*/outcomes.json
 """
 
 
