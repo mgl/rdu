@@ -3,12 +3,16 @@ title: Deleting files
 description: How marking, reviewing and confirming a deletion works, and what rdu refuses to delete.
 ---
 
+import DeletionDiagram from "../../../components/DeletionDiagram.astro";
+
 :::danger[Deletion is permanent]
 There is no Trash and no undo. A marked directory is removed with everything in
 it, including contents hidden by a filter or unreadable during the scan.
 :::
 
 ## Mark, review, confirm
+
+<DeletionDiagram />
 
 1. Press `d` on each entry you want to remove. This changes nothing on disk. A red
    `D` appears next to marked entries, and next to everything inside a marked

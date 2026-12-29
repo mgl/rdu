@@ -1,0 +1,106 @@
+---
+// Frames an SVG drawn 360 units wide, so that its text stays readable on a phone.
+interface Props {
+  label: string;
+  caption: string;
+  height: number;
+}
+
+const { label, caption, height } = Astro.props;
+---
+
+<figure class="diagram not-content">
+  <svg viewBox={`0 0 360 ${height}`} role="img" aria-label={label}>
+    <defs>
+      <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0 0L8 4L0 8Z" fill="context-stroke"></path>
+      </marker>
+    </defs>
+    <slot />
+  </svg>
+  <figcaption>{caption}</figcaption>
+</figure>
+
+<style>
+  .diagram {
+    margin-block: 1.75rem 2rem;
+    padding: 1rem;
+    border: 1px solid var(--sl-color-gray-5);
+    border-radius: 0.5rem;
+  }
+
+  svg {
+    display: block;
+    width: 100%;
+    max-width: 30rem;
+    height: auto;
+    margin-inline: auto;
+    font-size: 13px;
+  }
+
+  figcaption {
+    margin-top: 1rem;
+    color: var(--sl-color-gray-3);
+    font-size: var(--sl-text-sm);
+    text-align: center;
+    text-wrap: balance;
+  }
+
+  /* The drawings share these classes. */
+  svg :global(text) {
+    fill: var(--sl-color-gray-1);
+  }
+
+  svg :global(.note) {
+    fill: var(--sl-color-gray-3);
+    font-size: 11.5px;
+  }
+
+  svg :global(.mono) {
+    font-family: var(--__sl-font-mono);
+    font-size: 12px;
+  }
+
+  svg :global(.mid) {
+    text-anchor: middle;
+  }
+
+  svg :global(.end) {
+    text-anchor: end;
+  }
+
+  svg :global(.strong) {
+    fill: var(--sl-color-white);
+    font-weight: 600;
+  }
+
+  svg :global(.box) {
+    fill: var(--sl-color-gray-6);
+    stroke: var(--sl-color-gray-4);
+  }
+
+  svg :global(.used) {
+    fill: var(--sl-color-accent);
+  }
+
+  svg :global(text.on-used) {
+    fill: #fff;
+    font-weight: 600;
+  }
+
+  svg :global(.empty) {
+    fill: none;
+    stroke: var(--sl-color-gray-4);
+    stroke-dasharray: 3 3;
+  }
+
+  svg :global(.line) {
+    fill: none;
+    stroke: var(--sl-color-gray-3);
+    stroke-width: 1.25;
+  }
+
+  svg :global(.danger) {
+    stroke: var(--sl-color-red);
+  }
+</style>

@@ -1,0 +1,91 @@
+{
+  "warm": {
+    "machine": "8-core WSL2",
+    "tools": {
+      "rdu": "0.1.4"
+    },
+    "runs": 10,
+    "warmups": 3,
+    "fixtures": [
+      {
+        "name": "Linux 7.2.2",
+        "entries": 100960,
+        "ms": {
+          "rdu": 73.0,
+          "pdu": 94.6,
+          "diskus": 94.1,
+          "dust": 113.5,
+          "dua": 868.7,
+          "du": 572.7,
+          "ncdu": 308.4,
+          "gdu": 189.7
+        }
+      },
+      {
+        "name": "flat-1m",
+        "entries": 1000001,
+        "ms": {
+          "rdu": 673.7,
+          "pdu": 964.2,
+          "diskus": 998.7,
+          "dust": 2010,
+          "dua": 12687,
+          "du": 3168,
+          "ncdu": 2303,
+          "gdu": 6349
+        }
+      },
+      {
+        "name": "wide-400k",
+        "entries": 500001,
+        "ms": {
+          "rdu": 397.8,
+          "pdu": 481.1,
+          "diskus": 705.0,
+          "dust": 673.2,
+          "dua": 6732,
+          "du": 5493,
+          "ncdu": 2196,
+          "gdu": 916.9
+        }
+      }
+    ]
+  },
+  "cold": {
+    "machine": "8-core WSL2",
+    "runs": 3,
+    "warmups": 0,
+    "fixtures": [
+      {
+        "name": "Linux 7.2.2",
+        "entries": 100960,
+        "ms": {
+          "rdu": 223.5,
+          "pdu": 435.1,
+          "diskus": 311.8,
+          "dust": 487.8
+        }
+      },
+      {
+        "name": "flat-1m",
+        "entries": 1000001,
+        "ms": {
+          "rdu": 3261,
+          "pdu": 3580,
+          "diskus": 3748,
+          "dust": 4711
+        }
+      },
+      {
+        "name": "wide-400k",
+        "entries": 500001,
+        "ms": {
+          "rdu": 1724,
+          "pdu": 4088,
+          "diskus": 2596,
+          "dust": 4329
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,198 @@
+---
+// Draws one chart per fixture. Each chart is a table, so its figures are text.
+import data from "../data/benchmarks.json";
+
+interface Props {
+  cache: "warm" | "cold";
+}
+
+type Times = Partial<Record<string, number>>;
+
+interface Section {
+  machine: string;
+  /** Day of the measurements, as YYYY-MM-DD. */
+  date?: string;
+  /** Measured version of each tool. */
+  tools?: Partial<Record<string, string>>;
+  runs: number;
+  warmups: number;
+  /** Mean times and standard deviations, in milliseconds. */
+  fixtures: { name: string; entries: number; ms: Times & { rdu: number }; stddev?: Times }[];
+}
+
+const section: Section = data[Astro.props.cache];
+const versions = Object.entries(section.tools ?? {});
+const charts = section.fixtures.map(({ name, entries, ms, stddev = {} }) => {
+  const times = Object.entries(ms) as [string, number][];
+  const slowest = Math.max(...times.map(([, time]) => time));
+  // One unit per chart, so that its values can be compared at a glance.
+  const format = (time: number, unit = true) =>
+    slowest < 1000
+      ? `${time.toFixed(1)}${unit ? " ms" : ""}`
+      : `${(time / 1000).toFixed(3)}${unit ? " s" : ""}`;
+  const rows = times
+    .sort(([, a], [, b]) => a - b)
+    .map(([tool, time]) => {
+      const deviation = stddev[tool];
+      return {
+        tool,
+        time: format(time),
+        deviation: deviation === undefined ? "" : `± ${format(deviation, false)}`,
+        ratio: tool === "rdu" ? "" : `${(time / ms.rdu).toFixed(1)}×`,
+        width: `${(time / slowest) * 100}%`,
+      };
+    });
+  // Every row reserves the same space, or the bars would differ in scale.
+  const deviations = rows.some(({ deviation }) => deviation);
+  return { name, deviations, entries: entries.toLocaleString("en-US"), rows };
+});
+---
+
+<p>
+  {section.machine}{section.date && `, ${section.date}`}. Mean of {section.runs} runs{
+    section.warmups > 0 && ` after ${section.warmups} warmups`
+  }.
+  {versions.length > 0 && ` Versions: ${versions.map((version) => version.join(" ")).join(", ")}.`}
+</p>
+{
+  charts.map(({ name, deviations, entries, rows }) => (
+    <table class="benchmark not-content">
+      <caption>
+        <strong>{name}</strong> {entries} entries
+      </caption>
+      <thead>
+        <tr>
+          <th scope="col">Tool</th>
+          <th scope="col">Mean time</th>
+          <th scope="col">Compared with rdu</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map(({ tool, time, deviation, ratio, width }) => (
+          <tr class:list={{ own: tool === "rdu" }}>
+            <th scope="row">{tool}</th>
+            <td class="time">
+              <div>
+                <span class="track">
+                  <span class="bar" style={{ width }} />
+                </span>
+                <span class="value">{time}</span>
+                {deviations && <span class="deviation">{deviation}</span>}
+              </div>
+            </td>
+            <td class="ratio">{ratio}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  ))
+}
+
+<style>
+  .benchmark {
+    display: table;
+    table-layout: fixed;
+    width: 100%;
+    margin-block: 1.5rem 2.25rem;
+    border-collapse: collapse;
+    font-size: var(--sl-text-sm);
+    font-variant-numeric: tabular-nums;
+  }
+
+  caption {
+    padding-bottom: 0.5rem;
+    color: var(--sl-color-gray-3);
+    text-align: start;
+  }
+
+  strong {
+    margin-inline-end: 0.5rem;
+    color: var(--sl-color-white);
+    font-size: var(--sl-text-base);
+  }
+
+  /* Only for screen readers. The first row also sets the widths of the columns. */
+  thead th {
+    height: 0;
+    padding: 0;
+    font-size: 0;
+    line-height: 0;
+  }
+
+  thead th:first-child {
+    width: 4rem;
+  }
+
+  thead th:last-child {
+    width: 3.5rem;
+  }
+
+  tbody th,
+  td {
+    padding: 0.2rem 0;
+    font-weight: 400;
+    line-height: 1.4;
+  }
+
+  tbody th {
+    font-family: var(--__sl-font-mono);
+    text-align: start;
+  }
+
+  .time div {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+
+  .track {
+    flex: 1;
+    border-inline-start: 1px solid var(--sl-color-gray-4);
+  }
+
+  .bar {
+    display: block;
+    min-width: 2px;
+    height: 0.875rem;
+    border-radius: 0 4px 4px 0;
+    background: var(--sl-color-gray-4);
+  }
+
+  .value {
+    width: 4.5rem;
+    text-align: end;
+  }
+
+  .deviation {
+    width: 4rem;
+    color: var(--sl-color-gray-3);
+  }
+
+  .ratio {
+    color: var(--sl-color-gray-3);
+    text-align: end;
+  }
+
+  .own th,
+  .own .value {
+    color: var(--sl-color-white);
+    font-weight: 600;
+  }
+
+  .own .bar {
+    background: var(--sl-color-accent);
+  }
+
+  /* The bars need the space on a phone. */
+  @media (max-width: 40rem) {
+    .deviation {
+      display: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .bar {
+      forced-color-adjust: none;
+    }
+  }
+</style>

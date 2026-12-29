@@ -41,6 +41,9 @@ date; update it with:
 UPDATE_DOCS=1 cargo test options_page
 ```
 
+The benchmark charts are drawn from `docs/src/data/benchmarks.json`: mean times and
+standard deviations are in milliseconds, and the page computes the ratios.
+
 `scripts/demo.sh` records the images in `assets/` from the real program.
 
 Changes to `docs/` and `assets/` are published when they reach `main`. The

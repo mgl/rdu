@@ -1,0 +1,42 @@
+---
+import Diagram from "./Diagram.astro";
+---
+
+<Diagram
+  height={372}
+  label="Deletion steps. Pressing d marks an entry and changes nothing on disk. Pressing x opens the review, and Esc returns to the marks. Typing DELETE and pressing Enter starts a check of each entry. An entry that is still the one you marked is deleted permanently. Otherwise it is kept and stays marked."
+  caption="Nothing changes on disk before the last step, and each entry is checked again just before it is removed."
+>
+  <rect class="box" x="60.5" y="0.5" width="180" height="46" rx="6"></rect>
+  <text class="strong mid" x="150" y="20">Marked</text>
+  <text class="note mid" x="150" y="37">nothing changes on disk</text>
+
+  <path class="line" d="M150 47V92" marker-end="url(#arrow)"></path>
+  <text class="end" x="142" y="74">press x</text>
+
+  <rect class="box" x="60.5" y="94.500" width="180" height="46" rx="6"></rect>
+  <text class="strong mid" x="150" y="114">Review</text>
+  <text class="note mid" x="150" y="131">full path of every entry</text>
+
+  <path class="line" d="M241 117H290V24H245" marker-end="url(#arrow)"></path>
+  <text x="298" y="75">Esc</text>
+
+  <path class="line" d="M150 141V186" marker-end="url(#arrow)"></path>
+  <text class="end" x="142" y="168">type DELETE</text>
+
+  <rect class="box" x="60.5" y="188.500" width="180" height="46" rx="6"></rect>
+  <text class="strong mid" x="150" y="208">Check each entry</text>
+  <text class="note mid" x="150" y="225">still the one you marked?</text>
+
+  <path class="line" d="M110 235V318" marker-end="url(#arrow)"></path>
+  <text class="end" x="102" y="282">yes</text>
+  <path class="line" d="M190 235V276H270V318" marker-end="url(#arrow)"></path>
+  <text x="236" y="268">no, or an error</text>
+
+  <rect class="box danger" x="20.5" y="320.500" width="150" height="46" rx="6"></rect>
+  <text class="strong mid" x="95" y="340">Deleted</text>
+  <text class="note mid" x="95" y="357">permanently</text>
+  <rect class="box" x="195.500" y="320.500" width="150" height="46" rx="6"></rect>
+  <text class="strong mid" x="270" y="340">Kept</text>
+  <text class="note mid" x="270" y="357">and still marked</text>
+</Diagram>
