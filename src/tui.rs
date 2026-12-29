@@ -77,11 +77,24 @@ pub struct Model {
     apply_requested: bool,
     message: String,
     dialog_scroll: u16,
+    /// Children in display order, rebuilt only when `listed` is out of date.
+    rows: Vec<Child>,
+    listed: Option<Listed>,
+}
+
+/// Everything the displayed rows depend on, besides the tree itself.
+#[derive(Clone, PartialEq)]
+struct Listed {
+    path: Vec<usize>,
+    filter: String,
+    sort: SortBy,
+    order: Order,
+    apparent: bool,
 }
 
 impl Model {
     pub fn new(tree: Dir) -> Self {
-        Self {
+        let mut model = Self {
             tree,
             path: Vec::new(),
             cursor: 0,
@@ -98,7 +111,16 @@ impl Model {
             apply_requested: false,
             message: String::new(),
             dialog_scroll: 0,
-        }
+            rows: Vec::new(),
+            listed: None,
+        };
+        model.sync_rows();
+        model
+    }
+
+    pub fn set_apparent(&mut self, apparent: bool) {
+        self.apparent = apparent;
+        self.sync_rows();
     }
 
     pub fn should_quit(&self) -> bool {
@@ -136,7 +158,29 @@ impl Model {
     }
 
     /// Sorted and filtered children.
-    pub fn rows(&self) -> Vec<Child> {
+    pub fn rows(&self) -> &[Child] {
+        &self.rows
+    }
+
+    /// Rebuilds the rows if anything they depend on has changed.
+    ///
+    /// Sorting a huge directory takes far longer than drawing a frame, so moving
+    /// the cursor must not repeat it.
+    fn sync_rows(&mut self) {
+        let listed = Listed {
+            path: self.path.clone(),
+            filter: self.filter.clone(),
+            sort: self.sort,
+            order: self.order,
+            apparent: self.apparent,
+        };
+        if self.listed.as_ref() != Some(&listed) {
+            self.rows = self.list();
+            self.listed = Some(listed);
+        }
+    }
+
+    fn list(&self) -> Vec<Child> {
         let dir = self.current();
         let needle = self.filter.to_lowercase();
         let sort = match self.sort {
@@ -161,7 +205,12 @@ impl Model {
 
     /// Handles one key press.
     pub fn on_key(&mut self, key: KeyEvent) {
+        let interrupt = key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
         match self.mode {
+            Mode::Filtering | Mode::Help | Mode::Message if interrupt => {
+                self.mode = Mode::Browsing;
+                self.request_delete(true);
+            }
             Mode::Help => self.mode = Mode::Browsing,
             Mode::Filtering => self.filter_key(key),
             Mode::Browsing => self.browse_key(key),
@@ -173,11 +222,11 @@ impl Model {
                 _ => self.mode = Mode::Browsing,
             },
         }
+        self.sync_rows();
     }
 
     fn browse_key(&mut self, key: KeyEvent) {
-        let rows = self.rows();
-        let last = rows.len().saturating_sub(1);
+        let last = self.rows.len().saturating_sub(1);
         match key.code {
             KeyCode::Char('q') => self.request_delete(true),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -192,7 +241,7 @@ impl Model {
             KeyCode::PageUp => self.cursor = self.cursor.saturating_sub(10),
 
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => {
-                self.descend(rows.get(self.cursor).and_then(|row| row.dir_index))
+                self.descend(self.rows.get(self.cursor).and_then(|row| row.dir_index))
             }
             KeyCode::Left | KeyCode::Char('h') => self.ascend(),
 
@@ -202,8 +251,8 @@ impl Model {
             KeyCode::Char('m') => self.set_sort(SortBy::Mtime),
             KeyCode::Char('a') => self.apparent = !self.apparent,
             KeyCode::Char('d') | KeyCode::Delete => {
-                if let Some(row) = rows.get(self.cursor) {
-                    self.toggle_delete(row);
+                if let Some(row) = self.rows.get(self.cursor).cloned() {
+                    self.toggle_delete(&row);
                 }
             }
             KeyCode::Char('u') => {
@@ -298,6 +347,8 @@ impl Model {
             };
             self.path.push(index);
         }
+        self.listed = None;
+        self.sync_rows();
         self.cursor = self.cursor.min(self.rows().len().saturating_sub(1));
     }
 
@@ -311,9 +362,16 @@ impl Model {
             KeyCode::Backspace => {
                 self.filter.pop();
             }
-            KeyCode::Char(c) => self.filter.push(c),
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.filter.push(c);
+            }
             _ => {}
         }
+        self.sync_rows();
         self.cursor = self.cursor.min(self.rows().len().saturating_sub(1));
     }
 
@@ -338,8 +396,9 @@ impl Model {
     fn ascend(&mut self) {
         if let Some(leaving) = self.path.pop() {
             self.filter.clear();
+            self.sync_rows();
             self.cursor = self
-                .rows()
+                .rows
                 .iter()
                 .position(|row| row.dir_index == Some(leaving))
                 .unwrap_or(0);
@@ -355,7 +414,7 @@ pub fn run(
     refresh: Option<Refresh>,
 ) -> io::Result<Flag> {
     let mut model = Model::new(tree);
-    model.apparent = apparent;
+    model.set_apparent(apparent);
     model.size_format = size_format;
     if refresh.is_some() {
         model.batch = Some(Batch::new(std::path::Path::new(model.tree.fs_name()))?);
@@ -595,7 +654,12 @@ fn listing(frame: &mut ratatui::Frame, area: Rect, model: &Model) {
         .unwrap_or(0)
         .max(1);
 
-    let table_rows: Vec<Row> = rows
+    // Build only the lines that fit, ending at the cursor once it leaves the
+    // first page.
+    let height = usize::from(area.height);
+    let first = (model.cursor + 1).saturating_sub(height).min(rows.len());
+    let visible = &rows[first..rows.len().min(first + height)];
+    let table_rows: Vec<Row> = visible
         .iter()
         .map(|row| {
             let size = row.shown_size(model.apparent);
@@ -656,7 +720,7 @@ fn listing(frame: &mut ratatui::Frame, area: Rect, model: &Model) {
         })
         .collect();
 
-    let mut state = TableState::default().with_selected(Some(model.cursor));
+    let mut state = TableState::default().with_selected(Some(model.cursor.saturating_sub(first)));
     frame.render_stateful_widget(
         Table::new(
             table_rows,
@@ -1078,6 +1142,37 @@ mod tests {
         press(&mut model, KeyCode::Esc);
         assert_eq!(model.rows().len(), total, "Esc clears the filter");
         assert_eq!(model.mode, Mode::Browsing);
+    }
+
+    #[test]
+    fn ctrl_c_quits_from_every_non_destructive_mode() {
+        let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        for opener in ['/', '?', 'd'] {
+            let mut model = model();
+            press(&mut model, KeyCode::Char(opener));
+            assert_ne!(model.mode, Mode::Browsing);
+            model.on_key(interrupt);
+            assert!(model.should_quit(), "after {opener}");
+            assert!(model.filter.is_empty());
+        }
+    }
+
+    #[test]
+    fn long_lists_draw_the_page_that_contains_the_cursor() {
+        let mut root = Dir::new("/tmp/long");
+        for index in 0..100 {
+            root.push_file(format!("file{index:03}"), FileStats::plain(1, 1, 0));
+        }
+        let mut model = Model::new(root);
+        press(&mut model, KeyCode::Char('n'));
+        press(&mut model, KeyCode::Char('n'));
+        let screen = render(&model, 100, 12);
+        assert!(screen.contains("file000") && screen.contains("file009"));
+        assert!(!screen.contains("file010"));
+        press(&mut model, KeyCode::End);
+        let screen = render(&model, 100, 12);
+        assert!(screen.contains("file090") && screen.contains("file099"));
+        assert!(!screen.contains("file089"));
     }
 
     #[test]
