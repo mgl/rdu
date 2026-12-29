@@ -70,7 +70,7 @@ package)
 			repo_gpgcheck=1
 			gpgkey=$site/rdu.asc
 		REPO
-		versions="$(dnf -q -y repoquery --repo rdu --showduplicates --qf '%{version}\n' rdu)"
+		versions="$(dnf -q -y repoquery --repo rdu --qf '%{version}\n' rdu)"
 		install_and_upgrade "$versions" - dnf
 		# On an installed package, only `upgrade` moves to the new version.
 		if command -v rdu > /dev/null; then dnf upgrade -y rdu; else dnf install -y rdu; fi
