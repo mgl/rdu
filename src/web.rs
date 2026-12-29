@@ -11,6 +11,7 @@ mod view;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -130,6 +131,8 @@ fn open_browser(url: &str) {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            // Ctrl-C stops rdu, not a browser that it was the first to open.
+            .process_group(0)
             .spawn();
         if started.is_ok() {
             return;

@@ -60,4 +60,6 @@ The same applies to the container, whose `localhost` is not yours.
 It can only read the scan: nothing can be deleted from it, and files are never
 opened. rdu listens on `localhost` only. The address contains a random token that
 changes every time, and requests from other sites are refused. Keep the address to
-yourself, since it gives access to the names of your files.
+yourself, since it gives access to the names of your files. If rdu is what started
+your browser, other users of the machine can read the address in the list of
+processes. It is worthless once rdu has stopped.

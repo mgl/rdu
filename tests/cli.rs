@@ -254,8 +254,10 @@ fn the_web_view_opens_a_browser_and_answers_it() {
     let tools = TempDir::new().unwrap();
     let browser = tools.path().join("browser");
     let opened = tools.path().join("opened");
+    // Writes the address, then its own process and process group.
     let script = format!(
-        "#!/bin/sh\necho \"$1\" >{0}.new\nmv {0}.new {0}\n",
+        "#!/bin/sh\nread -r _ _ _ _ group _ </proc/$$/stat\n\
+         echo \"$1 $$ $group\" >{0}.new\nmv {0}.new {0}\n",
         opened.display()
     );
     fs::write(&browser, script).unwrap();
@@ -303,5 +305,10 @@ fn the_web_view_opens_a_browser_and_answers_it() {
     );
     assert!(stranger.starts_with("HTTP/1.1 403"), "{stranger}");
     assert!(malformed.starts_with("HTTP/1.1 400"), "{malformed}");
-    assert_eq!(fs::read_to_string(opened).unwrap().trim(), url);
+    let opened = fs::read_to_string(opened).unwrap();
+    let [address, process, group] = opened.split_whitespace().collect::<Vec<_>>()[..] else {
+        panic!("{opened}");
+    };
+    assert_eq!(address, url);
+    assert_eq!(process, group, "Ctrl-C would stop the browser too");
 }
