@@ -189,6 +189,7 @@ jobs:
         run: python3 scripts/ci/leaks.py target/debug/rdu
 
   sanitizers:
+    name: sanitizers (${{ matrix.sanitizer }})
     strategy:
       fail-fast: false
       matrix:
@@ -198,6 +199,7 @@ jobs:
           # Checks the scanner's `unsafe impl Sync` for data races.
           - sanitizer: thread
             arguments: -Zbuild-std
+            rustflags: --cfg tsan
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
@@ -222,7 +224,7 @@ jobs:
           find "$TMPDIR" -mindepth 1 | tee leftovers
           test ! -s leftovers
         env:
-          RUSTFLAGS: -Zsanitizer=${{ matrix.sanitizer }}
+          RUSTFLAGS: -Zsanitizer=${{ matrix.sanitizer }} ${{ matrix.rustflags }}
           ASAN_OPTIONS: detect_leaks=1
           ARGUMENTS: ${{ matrix.arguments }}
 

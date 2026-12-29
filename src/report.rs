@@ -575,8 +575,14 @@ mod tests {
                 export(&dir, &mut buffer, Attributes::default(), "t", 0).unwrap();
                 (dir.items, import(buffer.as_slice()))
             };
-            let (items, restored) = nested(MAX_DEPTH);
+            // ThreadSanitizer records calls in a fixed-size stack that this much
+            // recursion overflows. Every other test run covers the real limit.
+            let deepest = if cfg!(tsan) { MAX_DEPTH / 8 } else { MAX_DEPTH };
+            let (items, restored) = nested(deepest);
             assert_eq!(restored.unwrap().items, items);
+            if cfg!(tsan) {
+                return;
+            }
             let Err(error) = nested(MAX_DEPTH + 10).1 else {
                 panic!("the report is too deep");
             };

@@ -30,6 +30,8 @@ tempfile = "3.27.0"
 rustix = { version = "1.1.4", features = ["fs", "process"] }
 
 [lints.rust]
+# CI sets `tsan` when it builds with ThreadSanitizer.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tsan)'] }
 unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]
