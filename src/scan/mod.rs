@@ -858,10 +858,7 @@ mod tests {
             file.set_modified(time).unwrap();
         }
         let mut filters = Filters::default();
-        filters.time(crate::filter::TimeWindow {
-            from: Some(1_500_000_000_000),
-            to: None,
-        });
+        filters.time(Some(1_500_000_000_000..=i128::MAX));
         let dir = scan(root.path(), &filters, Options::default());
         let names: Vec<_> = dir.entries().map(|entry| entry.name).collect();
         assert_eq!(names, ["new"]);
@@ -1346,7 +1343,7 @@ mod tests {
     fn ignored_directories_contribute_nothing() {
         let root = fixture();
         let mut filters = Filters::default();
-        filters.ignore_paths(root.path(), ["skipme"]);
+        filters.ignore_paths(root.path(), &["skipme".into()]);
 
         let dir = scan(root.path(), &filters, Options::default());
         assert!(

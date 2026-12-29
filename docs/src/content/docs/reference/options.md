@@ -4,7 +4,7 @@ description: Every command-line option of rdu.
 editUrl: false
 ---
 
-<!-- Generated from src/main.rs: UPDATE_DOCS=1 cargo test options_page -->
+<!-- Generated from src/cli.rs: UPDATE_DOCS=1 cargo test options_page -->
 
 ```text
 rdu [OPTIONS] [PATH]
