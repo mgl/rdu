@@ -1,0 +1,86 @@
+/* The colors of the terminal recordings, so that they blend with the pages. */
+:root {
+  --sl-font: "Inter Variable";
+  --sl-font-mono: "JetBrains Mono Variable";
+  --sl-content-width: 46rem;
+
+  --sl-color-gray-1: #e6eaf1;
+  --sl-color-gray-2: #bcc5d3;
+  --sl-color-gray-3: #8591a5;
+  --sl-color-gray-4: #4d586b;
+  --sl-color-gray-5: #29313f;
+  --sl-color-gray-6: #171d28;
+  --sl-color-black: #0f141d;
+  --sl-color-bg-nav: var(--sl-color-black);
+  --sl-color-bg-sidebar: var(--sl-color-black);
+  --sl-color-hairline: var(--sl-color-gray-5);
+
+  --sl-color-accent-low: #0c3324;
+  --sl-color-accent: #1f9d68;
+  --sl-color-accent-high: #63e6a9;
+}
+
+:root[data-theme="light"] {
+  --sl-color-gray-1: #1b2230;
+  --sl-color-gray-2: #333d4e;
+  --sl-color-gray-3: #566175;
+  --sl-color-gray-4: #8591a5;
+  --sl-color-gray-5: #c9d0db;
+  --sl-color-gray-6: #e9edf2;
+  --sl-color-gray-7: #f5f7f9;
+  --sl-color-black: #ffffff;
+
+  --sl-color-accent-low: #d3f5e4;
+  --sl-color-accent: #137a4e;
+  --sl-color-accent-high: #0b5134;
+}
+
+h1,
+h2,
+h3 {
+  letter-spacing: -0.02em;
+}
+
+/* The title of a page uses the program's own typeface when it is its name. */
+.site-title {
+  font-family: var(--__sl-font-mono);
+  letter-spacing: -0.03em;
+}
+
+/* Landing page */
+[data-has-hero] .hero {
+  grid-template-columns: 100%;
+  padding-block: clamp(2rem, 8vmin, 5rem) 1.5rem;
+}
+
+[data-has-hero] .hero .stack {
+  text-align: start;
+}
+
+[data-has-hero] .hero .copy {
+  align-items: flex-start;
+}
+
+[data-has-hero] .hero .actions {
+  justify-content: flex-start;
+}
+
+[data-has-hero] .hero h1 {
+  letter-spacing: -0.04em;
+}
+
+/* Option names: keep both dashes apart, and headings free of the code box. */
+code {
+  font-variant-ligatures: none;
+}
+
+.sl-markdown-content :is(h2, h3) code {
+  padding: 0;
+  background: none;
+  font-size: 0.8em;
+}
+
+.site-title img {
+  height: 1.5rem;
+  margin-inline-end: -0.25rem;
+}

@@ -1,0 +1,39 @@
+---
+title: rdu
+description: A fast disk usage analyzer for Linux, with an interactive terminal browser.
+template: splash
+editUrl: false
+hero:
+  title: See what fills your disk.
+  tagline: rdu scans a directory tree in parallel, then lets you browse it by size, clean it up, or pipe the result to a script.
+  actions:
+    - text: Install rdu
+      link: /rdu/installation/
+      icon: right-arrow
+    - text: Quick start
+      link: /rdu/quick-start/
+      variant: minimal
+---
+
+import Demo from "../../components/Demo.astro";
+
+<Demo />
+
+## One command, two outputs
+
+In a terminal, `rdu` opens the browser. Piped or redirected, it prints text.
+
+```sh
+rdu ~                      # browse your home directory
+rdu -n --top 20 ~          # list the 20 largest files
+rdu -n --depth 2 /var      # total each directory, two levels deep
+```
+
+## Built for real disks
+
+- **Parallel scanning.** Several workers per core keep metadata lookups in flight. The [benchmarks](/rdu/benchmarks/) compare rdu with seven other tools, and the scripts to repeat them are in the repository.
+- **The same accounting as `du`.** Allocated blocks are counted, and hard links only once. Unreadable directories are flagged, never estimated. [How sizes are counted](/rdu/guides/sizes/)
+- **Careful deletion.** Marking never touches a file. You review full paths and type `DELETE` before anything is removed. [How deletion works](/rdu/guides/deleting/)
+- **Reports you can keep.** Save a scan as JSON, and browse it later or on another machine. The format is compatible with gdu. [JSON reports](/rdu/guides/reports/)
+
+rdu is a static binary for x86-64 and ARM64 Linux, released under the MIT license.

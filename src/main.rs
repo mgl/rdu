@@ -474,6 +474,85 @@ fn is_broken_pipe(err: &(dyn Error + 'static)) -> bool {
 mod tests {
     use super::*;
 
+    /// Describes every option as a page of the documentation.
+    fn options_page() -> String {
+        use clap::CommandFactory;
+        use std::fmt::Write;
+
+        let mut command = Cli::command();
+        command.build();
+        let mut page = String::from(
+            "---\n\
+             title: Options\n\
+             description: Every command-line option of rdu.\n\
+             editUrl: false\n\
+             ---\n\n\
+             <!-- Generated from src/main.rs: UPDATE_DOCS=1 cargo test options_page -->\n\n\
+             ```text\nrdu [OPTIONS] [PATH]\n```\n",
+        );
+        let option_name = regex::Regex::new(r"\B'?(--?[a-z]+)\b'?").unwrap();
+        for arg in command.get_arguments() {
+            let value = arg
+                .get_value_names()
+                .filter(|_| arg.is_positional() || arg.get_action().takes_values());
+            let value = value.map_or(String::new(), |names| format!("<{}>", names[0]));
+            let names: Vec<String> = [
+                arg.get_short().map(|short| format!("-{short}")),
+                arg.get_long().map(|long| format!("--{long}")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let usage = format!("{} {value}", names.join(", "));
+            let help = arg.get_long_help().or(arg.get_help()).unwrap();
+            // Typography would turn bare option names into dashes.
+            let help = option_name
+                .replace_all(&help.to_string(), "`$1`")
+                .into_owned();
+            let help = help.trim_end_matches('.');
+            write!(page, "\n## `{}`\n\n{help}.\n", usage.trim()).unwrap();
+
+            if arg.is_positional() {
+                let default = arg.get_default_values()[0].to_string_lossy();
+                write!(page, "\nDefault: `{default}`\n").unwrap();
+            }
+            // Each conflict is only declared on one of the two options.
+            let conflicts: Vec<String> = command
+                .get_arguments()
+                .filter(|other| {
+                    command.get_arg_conflicts_with(arg).contains(other)
+                        || command.get_arg_conflicts_with(other).contains(&arg)
+                })
+                .filter_map(|other| other.get_long())
+                .map(|long| format!("`--{long}`"))
+                .collect();
+            if !conflicts.is_empty() {
+                write!(
+                    page,
+                    "\nCannot be combined with {}.\n",
+                    conflicts.join(" or ")
+                )
+                .unwrap();
+            }
+        }
+        page
+    }
+
+    #[test]
+    fn options_page_is_current() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/docs/src/content/docs/reference/options.md"
+        );
+        if std::env::var_os("UPDATE_DOCS").is_some() {
+            std::fs::write(path, options_page()).unwrap();
+        }
+        assert!(
+            std::fs::read_to_string(path).unwrap() == options_page(),
+            "the options changed: run UPDATE_DOCS=1 cargo test options_page"
+        );
+    }
+
     #[test]
     fn progress_paths_are_escaped_before_elision() {
         let shown = elide(&escape_name("/tmp/a\n\u{1b}\u{202e}"), 60);
