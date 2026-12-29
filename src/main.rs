@@ -10,6 +10,7 @@ mod scan;
 mod session;
 mod tree;
 mod tui;
+mod web;
 
 use std::error::Error;
 use std::fs::File;
@@ -97,6 +98,17 @@ fn run(cli: &Cli) -> Fallible {
         }
     };
     let size_format = cli.size_format();
+
+    if cli.web {
+        if tree.stats.flag.is_incomplete() {
+            eprintln!("rdu: scan incomplete: unreadable paths were skipped");
+        }
+        let settings = web::Settings {
+            apparent: cli.show_apparent_size,
+            si: cli.si,
+        };
+        return Ok(web::run(&tree, &settings)?);
+    }
 
     if cli.interactive() {
         let first = tree.stats.flag;

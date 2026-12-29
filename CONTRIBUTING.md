@@ -84,7 +84,7 @@ npm run dev      # local preview
 npm run build    # also checks internal links
 ```
 
-The options page is generated from `src/main.rs`. A test fails when it is out of
+The options page is generated from `src/cli.rs`. A test fails when it is out of
 date; update it with:
 
 ```sh

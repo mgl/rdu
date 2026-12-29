@@ -33,6 +33,7 @@ rdu -n --depth 2 /var      # total each directory, two levels deep
 
 - **Parallel scanning.** Several workers per core keep metadata lookups in flight. The [benchmarks](/rdu/benchmarks/) compare rdu with other tools, and the scripts to repeat them are in the repository.
 - **The same accounting as `du`.** Allocated blocks are counted, and hard links only once. Unreadable directories are flagged, never estimated. [How sizes are counted](/rdu/guides/sizes/)
+- **A map of your disk.** `rdu --web` shows a whole directory at once in your web browser, colored by type of file. [The web view](/rdu/guides/web/)
 - **Careful deletion.** Marking never touches a file. You review full paths and type `DELETE` before anything is removed. [How deletion works](/rdu/guides/deleting/)
 - **Reports you can keep.** Save a scan as JSON, and browse it later or on another machine. The format is compatible with gdu. [JSON reports](/rdu/guides/reports/)
 

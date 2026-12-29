@@ -53,7 +53,7 @@ pub struct Cli {
 
     /// Use decimal SI prefixes (kB, MB) instead of binary ones (KiB, MiB).
     #[arg(long)]
-    si: bool,
+    pub si: bool,
 
     /// Print raw byte counts with no unit.
     #[arg(long, conflicts_with_all = ["si", "show_in_kib"])]
@@ -147,6 +147,15 @@ pub struct Cli {
     /// Print to stdout instead of opening the browser.
     #[arg(short = 'n', long)]
     non_interactive: bool,
+
+    /// Show the result as a map in a web browser, on this machine only.
+    ///
+    /// The page is read-only, and works until you press Ctrl-C.
+    #[arg(short, long, conflicts_with_all = [
+        "non_interactive", "summarize", "top", "depth", "output_file",
+        "show_item_count", "reverse_sort", "no_prefix", "show_in_kib",
+    ])]
+    pub web: bool,
 }
 
 impl Cli {
@@ -191,7 +200,7 @@ impl Cli {
 
     /// Returns the storage depth needed by the selected output.
     fn depth_cap(&self) -> Option<u32> {
-        if self.interactive() || self.output_file.is_some() || self.top.is_some() {
+        if self.interactive() || self.web || self.output_file.is_some() || self.top.is_some() {
             None
         } else if self.summarize {
             Some(0)
@@ -352,6 +361,7 @@ mod tests {
             (vec!["rdu", "-n", "--depth", "3"], Some(3)),
             (vec!["rdu", "-n", "--top", "0"], None),
             (vec!["rdu", "-o", "-"], None),
+            (vec!["rdu", "--web"], None),
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
             assert_eq!(cli.depth_cap(), expected);
