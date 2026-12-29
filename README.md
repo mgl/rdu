@@ -137,7 +137,7 @@ container-local; saving JSON reports requires a writable output mount.
 
 ### Source
 
-Requires Rust **1.99.1** or newer.
+Requires Rust **1.101.0** or newer.
 
 ```sh
 cargo install --git https://github.com/mgl/rdu.git

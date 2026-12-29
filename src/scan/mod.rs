@@ -161,7 +161,7 @@ impl InodeSet {
 }
 
 /// Inline storage for listing indices.
-type Entries = SmallVec<[u32; 16]>;
+type Entries = SmallVec<u32, 16>;
 
 /// Entry returned by `getdents64`, before `stat`.
 struct RawEntry {
@@ -188,15 +188,15 @@ enum ResolvedEntry {
 /// A directory's entries, with every name in a single allocation.
 #[derive(Default)]
 struct Listing {
-    names: SmallVec<[u8; 64]>,
-    entries: SmallVec<[RawEntry; 8]>,
+    names: SmallVec<u8, 64>,
+    entries: SmallVec<RawEntry, 8>,
 }
 
 impl Listing {
     /// Stores a name as Unix bytes followed by NUL.
     fn push(&mut self, name: &[u8], kind: FileType) {
         let start = self.names.len() as u32;
-        self.names.extend_from_slice(name);
+        self.names.extend(name);
         self.names.push(0);
         self.entries.push(RawEntry {
             name_start: start,
