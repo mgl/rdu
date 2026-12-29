@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 
@@ -53,42 +53,61 @@ impl Flag {
     }
 }
 
-/// The measured facts about one file, as handed to its directory.
-#[derive(Clone, Copy, Debug)]
-pub struct FileStats {
+/// The measurements of a file, or the totals of a directory and its contents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Apparent size.
     pub size: i64,
+    /// Disk usage.
     pub usage: i64,
+    /// Latest modification time in Unix seconds.
     pub mtime: i64,
+    /// Number of items, including this one.
+    pub items: i64,
     pub flag: Flag,
-    /// Whether these bytes add to the parent's totals.
-    pub counted: bool,
 }
 
-impl FileStats {
-    /// An ordinary file whose bytes count in full.
-    pub fn plain(size: i64, usage: i64, mtime: i64) -> Self {
+impl Stats {
+    /// An ordinary file.
+    pub fn file(size: i64, usage: i64, mtime: i64) -> Self {
         Self {
             size,
             usage,
             mtime,
+            items: 1,
             flag: Flag::Ok,
-            counted: true,
         }
     }
 
     pub fn with_flag(self, flag: Flag) -> Self {
         Self { flag, ..self }
     }
-}
 
-/// Summary passed upward when a child is not stored.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Summary {
-    pub size: i64,
-    pub usage: i64,
-    pub items: i64,
-    pub mtime: i64,
-    pub flag: Flag,
+    /// Apparent size or disk usage, whichever is being reported.
+    pub fn shown_size(&self, apparent: bool) -> i64 {
+        if apparent { self.size } else { self.usage }
+    }
+
+    /// Adds a finished child to these totals.
+    pub fn add(&mut self, child: &Stats) {
+        self.items += child.items;
+        self.mtime = self.mtime.max(child.mtime);
+        // The bytes of a repeated hard link belong to another name.
+        if child.flag != Flag::HardLink {
+            self.size += child.size;
+            self.usage += child.usage;
+        }
+        if child.flag.is_incomplete() {
+            self.mark_child_unreadable();
+        }
+    }
+
+    /// Records that a descendant could not be read, keeping a stronger error.
+    pub fn mark_child_unreadable(&mut self) {
+        if self.flag != Flag::Unreadable {
+            self.flag = Flag::ChildUnreadable;
+        }
+    }
 }
 
 /// Change to the charge carried by one name of a shared inode.
@@ -105,44 +124,34 @@ pub struct Correction {
 impl Correction {
     /// The directory component starting at byte `offset`.
     fn component(&self, offset: usize) -> &[u8] {
-        let rest = &self.directory[offset..];
-        let end = rest.iter().position(|&byte| byte == 0);
-        &rest[..end.expect("components are NUL-terminated")]
+        let (component, _) = self.directory[offset..]
+            .split_once(|&byte| byte == 0)
+            .expect("components are NUL-terminated");
+        component
     }
 }
 
-/// A non-directory entry. `name_*` index into the owning [`Dir`]'s name pool.
+/// A stored file. Its name is a range of the owning [`Dir`]'s name pool.
 #[derive(Clone, Debug)]
 struct FileRecord {
-    size: i64,
-    usage: i64,
-    mtime: i64,
+    stats: Stats,
     name_start: u32,
     name_len: u32,
-    flag: Flag,
-    raw_start: u32,
-    raw_len: u32,
+}
+
+impl FileRecord {
+    fn name<'a>(&self, names: &'a [u8]) -> &'a [u8] {
+        &names[self.name_start as usize..][..self.name_len as usize]
+    }
 }
 
 /// A directory and everything counted beneath it.
 #[derive(Clone, Debug, Default)]
 pub struct Dir {
-    /// Directory name, or the root path.
-    pub name: Box<str>,
-    /// Apparent size of the subtree.
-    pub size: i64,
-    /// Disk usage of the subtree.
-    pub usage: i64,
-    /// Latest subtree mtime in Unix seconds.
-    pub mtime: i64,
-    /// Number of items, including this directory.
-    pub items: i64,
-    pub flag: Flag,
-
-    /// Exact filesystem name; `name` is for display.
-    fs_name: Box<OsStr>,
-
-    /// Display and raw file names in one allocation.
+    /// Exact filesystem name, or the root path.
+    pub name: Box<OsStr>,
+    pub stats: Stats,
+    /// Exact file names in one allocation.
     names: Vec<u8>,
     files: Vec<FileRecord>,
     /// Child directories.
@@ -150,16 +159,13 @@ pub struct Dir {
 }
 
 /// Uniform view of a file or directory child.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Entry<'a> {
-    pub name: &'a str,
+    /// Name for display; invalid UTF-8 is replaced.
+    pub name: Cow<'a, str>,
     /// Exact filesystem name.
     pub fs_name: &'a OsStr,
-    pub size: i64,
-    pub usage: i64,
-    pub mtime: i64,
-    pub items: i64,
-    pub flag: Flag,
+    pub stats: Stats,
     /// Index in `Dir::dirs` when this is a directory.
     pub dir_index: Option<usize>,
     /// Child directory, when present.
@@ -169,11 +175,6 @@ pub struct Entry<'a> {
 impl Entry<'_> {
     pub fn is_dir(&self) -> bool {
         self.dir.is_some()
-    }
-
-    /// Apparent size or disk usage, whichever is being reported.
-    pub fn shown_size(&self, apparent: bool) -> i64 {
-        if apparent { self.size } else { self.usage }
     }
 }
 
@@ -224,109 +225,44 @@ impl Order {
 
 impl Dir {
     pub fn new(name: impl AsRef<OsStr>) -> Self {
-        let fs_name: OsString = name.as_ref().to_owned();
         Self {
-            name: fs_name.to_string_lossy().into_owned().into_boxed_str(),
-            fs_name: fs_name.into_boxed_os_str(),
-            items: 1,
+            name: name.as_ref().into(),
+            stats: Stats {
+                items: 1,
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
 
-    /// Creates a directory that only accumulates statistics.
-    pub fn aggregate() -> Self {
-        Self {
-            items: 1,
-            ..Default::default()
-        }
-    }
-
-    pub fn fs_name(&self) -> &OsStr {
-        &self.fs_name
-    }
-
-    /// Apparent size or disk usage, whichever is being reported.
-    pub fn shown_size(&self, apparent: bool) -> i64 {
-        if apparent { self.size } else { self.usage }
-    }
-
-    /// Records that a descendant could not be read, keeping a stronger error.
-    pub fn mark_child_unreadable(&mut self) {
-        if self.flag != Flag::Unreadable {
-            self.flag = Flag::ChildUnreadable;
-        }
-    }
-
-    /// Adds file statistics without storing the file.
-    pub fn account_file(&mut self, stats: FileStats) {
-        self.items += 1;
-        self.mtime = self.mtime.max(stats.mtime);
-        if stats.counted {
-            self.size += stats.size;
-            self.usage += stats.usage;
-        }
-    }
-
-    /// Folds a file in and keeps it for display.
-    pub fn push_file(&mut self, name: impl AsRef<OsStr>, stats: FileStats) {
-        self.account_file(stats);
-
-        let fs_name = name.as_ref();
-        let display_name = fs_name.to_string_lossy();
-        let start = self.names.len() as u32;
-        self.names.extend_from_slice(display_name.as_bytes());
-        // Valid UTF-8 names can share their display and filesystem bytes.
-        let raw_start = if matches!(display_name, Cow::Borrowed(_)) {
-            start
-        } else {
-            let raw_start = self.names.len() as u32;
-            self.names.extend_from_slice(fs_name.as_bytes());
-            raw_start
-        };
+    /// Adds a file to the totals and keeps it for display.
+    pub fn push_file(&mut self, name: impl AsRef<OsStr>, stats: Stats) {
+        self.stats.add(&stats);
+        let name = name.as_ref().as_bytes();
         self.files.push(FileRecord {
-            size: stats.size,
-            usage: stats.usage,
-            mtime: stats.mtime,
-            name_start: start,
-            name_len: display_name.len() as u32,
-            flag: stats.flag,
-            raw_start,
-            raw_len: fs_name.len() as u32,
+            stats,
+            name_start: self.names.len() as u32,
+            name_len: name.len() as u32,
         });
+        self.names.extend_from_slice(name);
     }
 
-    /// This directory reduced to what an ancestor needs from it.
-    pub fn summary(&self) -> Summary {
-        Summary {
-            size: self.size,
-            usage: self.usage,
-            items: self.items,
-            mtime: self.mtime,
-            flag: self.flag,
-        }
-    }
-
-    /// Folds a finished child's statistics in without storing it.
-    pub fn account(&mut self, child: &Summary) {
-        self.size += child.size;
-        self.usage += child.usage;
-        self.items += child.items;
-        self.mtime = self.mtime.max(child.mtime);
-
-        if child.flag.is_incomplete() {
-            self.mark_child_unreadable();
-        }
-    }
-
-    /// Folds a finished child directory's statistics in without storing it.
-    pub fn account_dir(&mut self, child: &Dir) {
-        self.account(&child.summary());
-    }
-
-    /// Folds a finished child directory in and keeps it for display.
+    /// Adds a finished child directory to the totals and keeps it for display.
     pub fn push_dir(&mut self, child: Dir) {
-        self.account_dir(&child);
+        self.stats.add(&child.stats);
         self.dirs.push(child);
+    }
+
+    /// Moves in the totals and files of `part`, a piece of this same directory.
+    pub fn append(&mut self, part: Dir) {
+        self.stats.add(&part.stats);
+        let offset = self.names.len() as u32;
+        self.names.extend_from_slice(&part.names);
+        self.files
+            .extend(part.files.into_iter().map(|file| FileRecord {
+                name_start: file.name_start + offset,
+                ..file
+            }));
     }
 
     /// Moves shared-file charges between the names of an inode.
@@ -338,8 +274,8 @@ impl Dir {
         let mut pending = vec![(self, corrections, 0)];
         while let Some((dir, corrections, depth)) = pending.pop() {
             for correction in corrections {
-                dir.size += correction.size;
-                dir.usage += correction.usage;
+                dir.stats.size += correction.size;
+                dir.stats.usage += correction.usage;
             }
 
             let here = corrections.partition_point(|c| c.directory.len() == depth);
@@ -347,10 +283,8 @@ impl Dir {
             if !here.is_empty() {
                 let flags: HashMap<&[u8], Flag> = here.iter().map(|c| (&*c.name, c.flag)).collect();
                 for file in &mut dir.files {
-                    let start = file.raw_start as usize;
-                    let name = &dir.names[start..start + file.raw_len as usize];
-                    if let Some(&flag) = flags.get(name) {
-                        file.flag = flag;
+                    if let Some(&flag) = flags.get(file.name(&dir.names)) {
+                        file.stats.flag = flag;
                     }
                 }
             }
@@ -367,8 +301,8 @@ impl Dir {
                 continue;
             }
             for child in &mut dir.dirs {
-                if let Some(corrections) = children.get(child.fs_name.as_bytes()) {
-                    let depth = depth + child.fs_name.len() + 1;
+                if let Some(corrections) = children.get(child.name.as_bytes()) {
+                    let depth = depth + child.name.len() + 1;
                     pending.push((child, corrections, depth));
                 }
             }
@@ -377,45 +311,33 @@ impl Dir {
 
     /// Applies the empty-directory rule after adding all children.
     pub fn finish(&mut self, child_count: usize) {
-        let counted_anything = self.items > 1;
-        if child_count == 0 || !counted_anything {
-            self.items = 1;
-            self.size += EMPTY_DIR_SIZE;
-            if child_count == 0 && self.flag == Flag::Ok {
-                self.flag = Flag::Empty;
+        if child_count == 0 || self.stats.items <= 1 {
+            self.stats.items = 1;
+            self.stats.size += EMPTY_DIR_SIZE;
+            if child_count == 0 && self.stats.flag == Flag::Ok {
+                self.stats.flag = Flag::Empty;
             }
         }
     }
 
     /// Iterates files followed by subdirectories.
     pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
-        let files = self.files.iter().map(|f| {
-            let start = f.name_start as usize;
+        let files = self.files.iter().map(|file| {
+            let fs_name = OsStr::from_bytes(file.name(&self.names));
             Entry {
-                name: std::str::from_utf8(&self.names[start..start + f.name_len as usize])
-                    .expect("lossy display names are valid UTF-8"),
-                fs_name: OsStr::from_bytes(
-                    &self.names[f.raw_start as usize..f.raw_start as usize + f.raw_len as usize],
-                ),
-                size: f.size,
-                usage: f.usage,
-                mtime: f.mtime,
-                items: 1,
-                flag: f.flag,
+                name: fs_name.to_string_lossy(),
+                fs_name,
+                stats: file.stats,
                 dir_index: None,
                 dir: None,
             }
         });
-        let dirs = self.dirs.iter().enumerate().map(|(dir_index, d)| Entry {
-            name: &d.name,
-            fs_name: d.fs_name(),
-            size: d.size,
-            usage: d.usage,
-            mtime: d.mtime,
-            items: d.items,
-            flag: d.flag,
-            dir_index: Some(dir_index),
-            dir: Some(d),
+        let dirs = self.dirs.iter().enumerate().map(|(index, dir)| Entry {
+            name: dir.name.to_string_lossy(),
+            fs_name: &dir.name,
+            stats: dir.stats,
+            dir_index: Some(index),
+            dir: Some(dir),
         });
         files.chain(dirs)
     }
@@ -431,13 +353,13 @@ impl Dir {
 /// Compares entries by field, then by natural name order.
 fn compare(a: &Entry<'_>, b: &Entry<'_>, by: SortBy) -> Ordering {
     let primary = match by {
-        SortBy::Usage => a.usage.cmp(&b.usage),
-        SortBy::ApparentSize => a.size.cmp(&b.size),
-        SortBy::ItemCount => a.items.cmp(&b.items),
-        SortBy::Mtime => a.mtime.cmp(&b.mtime),
+        SortBy::Usage => a.stats.usage.cmp(&b.stats.usage),
+        SortBy::ApparentSize => a.stats.size.cmp(&b.stats.size),
+        SortBy::ItemCount => a.stats.items.cmp(&b.stats.items),
+        SortBy::Mtime => a.stats.mtime.cmp(&b.stats.mtime),
         SortBy::Name => Ordering::Equal,
     };
-    primary.then_with(|| natord::compare(a.name, b.name))
+    primary.then_with(|| natord::compare(&a.name, &b.name))
 }
 
 #[cfg(test)]
@@ -447,14 +369,17 @@ mod tests {
     #[test]
     fn display_helpers_select_the_same_size_and_order() {
         let mut dir = Dir::new("root");
-        dir.push_file("sparse", FileStats::plain(8192, 0, 0));
-        dir.push_file("allocated", FileStats::plain(1024, 4096, 0));
+        dir.push_file("sparse", Stats::file(8192, 0, 0));
+        dir.push_file("allocated", Stats::file(1024, 4096, 0));
         for (apparent, total, first) in [(false, 4096, "allocated"), (true, 9216, "sparse")] {
-            assert_eq!(dir.shown_size(apparent), total);
+            assert_eq!(dir.stats.shown_size(apparent), total);
             let entries = dir.sorted(SortBy::size(apparent), Order::Descending);
             assert_eq!(entries[0].name, first);
             assert_eq!(
-                entries.iter().map(|e| e.shown_size(apparent)).sum::<i64>(),
+                entries
+                    .iter()
+                    .map(|e| e.stats.shown_size(apparent))
+                    .sum::<i64>(),
                 total
             );
         }
@@ -481,18 +406,18 @@ mod tests {
 
     fn dir_with_two_files() -> Dir {
         let mut dir = Dir::new("root");
-        dir.push_file("b.txt", FileStats::plain(100, 4096, 20));
-        dir.push_file("a.txt", FileStats::plain(300, 8192, 10));
+        dir.push_file("b.txt", Stats::file(100, 4096, 20));
+        dir.push_file("a.txt", Stats::file(300, 8192, 10));
         dir
     }
 
     #[test]
     fn stats_accumulate_as_children_are_added() {
         let dir = dir_with_two_files();
-        assert_eq!(dir.size, 400);
-        assert_eq!(dir.usage, 12288);
-        assert_eq!(dir.items, 3, "two files plus the directory itself");
-        assert_eq!(dir.mtime, 20, "the newest child mtime wins");
+        assert_eq!(dir.stats.size, 400);
+        assert_eq!(dir.stats.usage, 12288);
+        assert_eq!(dir.stats.items, 3, "two files plus the directory itself");
+        assert_eq!(dir.stats.mtime, 20, "the newest child mtime wins");
     }
 
     #[test]
@@ -506,10 +431,20 @@ mod tests {
     fn empty_directory_gets_the_sentinel_size() {
         let mut dir = Dir::new("empty");
         dir.finish(0);
-        assert_eq!(dir.size, EMPTY_DIR_SIZE);
-        assert_eq!(dir.usage, 0);
-        assert_eq!(dir.items, 1);
-        assert_eq!(dir.flag, Flag::Empty);
+        assert_eq!(dir.stats.size, EMPTY_DIR_SIZE);
+        assert_eq!(dir.stats.usage, 0);
+        assert_eq!(dir.stats.items, 1);
+        assert_eq!(dir.stats.flag, Flag::Empty);
+
+        let mut unreadable = Dir::new("unreadable");
+        unreadable.stats.flag = Flag::Unreadable;
+        unreadable.finish(0);
+        assert_eq!(unreadable.stats.flag, Flag::Unreadable);
+
+        let mut filtered = Dir::new("filtered");
+        filtered.finish(1);
+        assert_eq!(filtered.stats.size, EMPTY_DIR_SIZE);
+        assert_eq!(filtered.stats.flag, Flag::Ok, "it has a filtered file");
     }
 
     #[test]
@@ -520,8 +455,8 @@ mod tests {
         dir.push_dir(child);
 
         dir.finish(1);
-        assert_eq!(dir.items, 2);
-        assert_eq!(dir.usage, 0);
+        assert_eq!(dir.stats.items, 2);
+        assert_eq!(dir.stats.usage, 0);
         assert_eq!(dir.dirs.len(), 1);
     }
 
@@ -530,8 +465,8 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let mut dir = Dir::new("root");
-        dir.push_file(OsStr::from_bytes(b"bad\xff"), FileStats::plain(1, 1, 0));
-        dir.push_file(OsStr::from_bytes(b"bad\xfe"), FileStats::plain(1, 1, 0));
+        dir.push_file(OsStr::from_bytes(b"bad\xff"), Stats::file(1, 1, 0));
+        dir.push_file(OsStr::from_bytes(b"bad\xfe"), Stats::file(1, 1, 0));
 
         let entries: Vec<_> = dir.entries().collect();
         assert_eq!(entries[0].name, entries[1].name);
@@ -539,20 +474,43 @@ mod tests {
     }
 
     #[test]
+    fn appending_a_part_keeps_every_name_and_total() {
+        let mut dir = dir_with_two_files();
+        let mut part = Dir::default();
+        part.push_file("c.txt", Stats::file(1, 2, 30));
+        part.push_file("link", Stats::file(8, 8, 0).with_flag(Flag::HardLink));
+        part.stats.mark_child_unreadable();
+        dir.append(part);
+
+        let names: Vec<_> = dir.entries().map(|entry| entry.name).collect();
+        assert_eq!(names, ["b.txt", "a.txt", "c.txt", "link"]);
+        assert_eq!(
+            dir.stats,
+            Stats {
+                size: 401,
+                usage: 12290,
+                mtime: 30,
+                items: 5,
+                flag: Flag::ChildUnreadable,
+            }
+        );
+    }
+
+    #[test]
     fn unreadable_children_taint_ancestors_without_overriding_a_hard_error() {
         let mut parent = Dir::new("parent");
         let mut broken = Dir::new("broken");
-        broken.flag = Flag::Unreadable;
+        broken.stats.flag = Flag::Unreadable;
         parent.push_dir(broken);
-        assert_eq!(parent.flag, Flag::ChildUnreadable);
+        assert_eq!(parent.stats.flag, Flag::ChildUnreadable);
 
         let mut worse = Dir::new("worse");
-        worse.flag = Flag::Unreadable;
+        worse.stats.flag = Flag::Unreadable;
         let mut child = Dir::new("child");
-        child.flag = Flag::ChildUnreadable;
+        child.stats.flag = Flag::ChildUnreadable;
         worse.push_dir(child);
         assert_eq!(
-            worse.flag,
+            worse.stats.flag,
             Flag::Unreadable,
             "a hard error is not downgraded"
         );
@@ -561,9 +519,9 @@ mod tests {
     #[test]
     fn sorting_falls_back_to_natural_name_order() {
         let mut dir = Dir::new("root");
-        dir.push_file("file10", FileStats::plain(100, 0, 0));
-        dir.push_file("file9", FileStats::plain(100, 0, 0));
-        dir.push_file("big", FileStats::plain(500, 0, 0));
+        dir.push_file("file10", Stats::file(100, 0, 0));
+        dir.push_file("file9", Stats::file(100, 0, 0));
+        dir.push_file("big", Stats::file(500, 0, 0));
 
         let by_size = dir.sorted(SortBy::ApparentSize, Order::Descending);
         assert_eq!(by_size[0].name, "big");
@@ -572,7 +530,7 @@ mod tests {
 
         let by_name = dir.sorted(SortBy::Name, Order::Ascending);
         assert_eq!(
-            by_name.iter().map(|e| e.name).collect::<Vec<_>>(),
+            by_name.iter().map(|e| &*e.name).collect::<Vec<_>>(),
             ["big", "file9", "file10"]
         );
     }

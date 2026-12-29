@@ -70,10 +70,10 @@ impl<W: Write> Printer<W> {
     }
 
     fn item(&mut self, entry: &Entry<'_>) -> io::Result<()> {
-        let size = self.padded_size(entry.shown_size(self.apparent));
+        let size = self.padded_size(entry.stats.shown_size(self.apparent));
         let size = self.paint(&size, ORANGE);
 
-        let escaped = escape_name(entry.name);
+        let escaped = escape_name(&entry.name);
         let name = if entry.is_dir() {
             let directory_name = format!("/{escaped}");
             self.paint(&directory_name, BLUE).into_owned()
@@ -82,29 +82,33 @@ impl<W: Write> Printer<W> {
         };
 
         if self.show_item_count {
-            let count = format!("{:>COUNT_WIDTH$}", format_count(entry.items));
+            let count = format!("{:>COUNT_WIDTH$}", format_count(entry.stats.items));
             let count = self.paint(&count, RED);
-            writeln!(self.out, "{} {size} {count} {name}", entry.flag.as_char())
+            writeln!(
+                self.out,
+                "{} {size} {count} {name}",
+                entry.stats.flag.as_char()
+            )
         } else {
-            writeln!(self.out, "{} {size} {name}", entry.flag.as_char())
+            writeln!(self.out, "{} {size} {name}", entry.stats.flag.as_char())
         }
     }
 
     /// Prints the scanned path's total.
     pub fn summary(&mut self, dir: &Dir) -> io::Result<()> {
-        let size = self.padded_size(dir.shown_size(self.apparent));
+        let size = self.padded_size(dir.stats.shown_size(self.apparent));
         writeln!(
             self.out,
             "{} {}",
             self.paint(&size, ORANGE),
-            escape_name(&dir.name)
+            escape_name(&dir.name.to_string_lossy())
         )
     }
 
     /// Lists the tree to `depth`.
     pub fn depth(&mut self, dir: &Dir, depth: u32) -> io::Result<()> {
-        let root = PathBuf::from(dir.name.as_ref());
-        self.path_line(dir.shown_size(self.apparent), &root, true)?;
+        let root = PathBuf::from(&dir.name);
+        self.path_line(dir.stats.shown_size(self.apparent), &root, true)?;
         self.depth_inner(dir, &root, 0, depth)
     }
 
@@ -113,8 +117,12 @@ impl<W: Write> Printer<W> {
             return Ok(());
         }
         for entry in self.sorted(dir) {
-            let child = path.join(entry.name);
-            self.path_line(entry.shown_size(self.apparent), &child, entry.is_dir())?;
+            let child = path.join(entry.fs_name);
+            self.path_line(
+                entry.stats.shown_size(self.apparent),
+                &child,
+                entry.is_dir(),
+            )?;
             if let Some(subdir) = entry.dir {
                 self.depth_inner(subdir, &child, current + 1, max)?;
             }
@@ -154,7 +162,7 @@ fn largest_files(root: &Dir, n: usize, apparent: bool) -> Vec<(i64, PathBuf)> {
 
     // Keep the smallest candidate at the top for eviction.
     let mut heap: BinaryHeap<(Reverse<i64>, PathBuf)> = BinaryHeap::new();
-    visit(root, Path::new(root.name.as_ref()), n, apparent, &mut heap);
+    visit(root, Path::new(&root.name), n, apparent, &mut heap);
 
     let mut collected: Vec<_> = heap
         .into_iter()
@@ -173,16 +181,16 @@ fn visit(
 ) {
     for entry in dir.entries() {
         match entry.dir {
-            Some(subdir) => visit(subdir, &path.join(entry.name), n, apparent, heap),
+            Some(subdir) => visit(subdir, &path.join(entry.fs_name), n, apparent, heap),
             None => {
-                let size = entry.shown_size(apparent);
+                let size = entry.stats.shown_size(apparent);
                 if heap.len() < n {
-                    heap.push((Reverse(size), path.join(entry.name)));
+                    heap.push((Reverse(size), path.join(entry.fs_name)));
                 } else if let Some((Reverse(smallest), _)) = heap.peek()
                     && size > *smallest
                 {
                     heap.pop();
-                    heap.push((Reverse(size), path.join(entry.name)));
+                    heap.push((Reverse(size), path.join(entry.fs_name)));
                 }
             }
         }
@@ -192,15 +200,15 @@ fn visit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::FileStats;
+    use crate::tree::Stats;
 
     fn sample() -> Dir {
         let mut root = Dir::new("/tmp/sample");
-        root.push_file("small.txt", FileStats::plain(1024, 1024, 100));
+        root.push_file("small.txt", Stats::file(1024, 1024, 100));
 
         let mut sub = Dir::new("sub");
-        sub.push_file("huge.bin", FileStats::plain(1024 * 1024, 1024 * 1024, 200));
-        sub.push_file("medium.bin", FileStats::plain(4096, 4096, 150));
+        sub.push_file("huge.bin", Stats::file(1024 * 1024, 1024 * 1024, 200));
+        sub.push_file("medium.bin", Stats::file(4096, 4096, 150));
         sub.finish(2);
 
         root.push_dir(sub);
@@ -254,8 +262,8 @@ mod tests {
     #[test]
     fn top_uses_the_selected_size_and_honours_reverse_order() {
         let mut dir = Dir::new("/tmp/sample");
-        dir.push_file("sparse", FileStats::plain(1024 * 1024, 0, 0));
-        dir.push_file("allocated", FileStats::plain(4096, 8192, 0));
+        dir.push_file("sparse", Stats::file(1024 * 1024, 0, 0));
+        dir.push_file("allocated", Stats::file(4096, 8192, 0));
 
         let usage = render(|p| p.top(&dir, 2));
         let usage_lines: Vec<_> = usage.lines().collect();
@@ -330,7 +338,7 @@ mod tests {
     #[test]
     fn names_are_visibly_escaped_in_all_text_presentations() {
         let mut dir = Dir::new("/tmp/root\n\u{202e}");
-        dir.push_file("bad\u{1b}\r\u{7f}.txt", FileStats::plain(1, 1, 0));
+        dir.push_file("bad\u{1b}\r\u{7f}.txt", Stats::file(1, 1, 0));
 
         let listing = render(|p| p.dir(&dir));
         assert!(listing.contains(r"bad\x1b\r\x7f.txt"), "{listing:?}");

@@ -256,17 +256,9 @@ impl Filters {
         !self.ignored_paths.is_empty() || self.ignored_pattern.is_some()
     }
 
-    pub(crate) fn has_file_filter(&self) -> bool {
-        self.types.is_some()
-    }
-
     /// Whether files are filtered individually, by type or by time.
     pub(crate) fn selects_files(&self) -> bool {
         self.types.is_some() || self.time.from.is_some() || self.time.to.is_some()
-    }
-
-    pub(crate) fn has_dir_filter(&self) -> bool {
-        self.ignore_hidden || self.needs_path()
     }
 
     pub fn skip_dir(&self, name: &OsStr, path: &Path) -> bool {
@@ -282,8 +274,10 @@ impl Filters {
     }
 
     /// Rejects a file by name before `stat`.
-    pub fn skip_file(&self, name: &str) -> bool {
-        self.types.as_ref().is_some_and(|t| !t.accepts(name))
+    pub fn skip_file(&self, name: &OsStr) -> bool {
+        self.types
+            .as_ref()
+            .is_some_and(|types| !types.accepts(&name.to_string_lossy()))
     }
 
     pub fn accepts_mtime(&self, seconds: i64, nanoseconds: i64) -> bool {
