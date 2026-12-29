@@ -1,34 +1,20 @@
-//! Interactive browser using a model/update/view split.
+//! Interactive browser: keys update a [`Model`], and [`view`] draws it.
 
-use std::ffi::OsString;
-use std::io::{self, Stdout};
-use std::path::PathBuf;
+mod view;
+
+use std::io;
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-};
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::DefaultTerminal;
 
-use crate::delete::Batch;
-use crate::format::{SizeFormat, escape_name, format_count, format_number, format_size};
-use crate::tree::{Dir, Flag, Order, SortBy};
-
-/// Width of the usage bar.
-const BAR_WIDTH: usize = 24;
-
-pub type Refresh = Box<dyn FnMut() -> io::Result<Dir> + Send>;
+use crate::format::SizeFormat;
+use crate::session::{Applied, Session};
+use crate::tree::{Flag, SortBy};
 
 /// What the browser is currently doing.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Mode {
+enum Mode {
     Browsing,
     /// Typing a name filter.
     Filtering,
@@ -38,173 +24,39 @@ pub enum Mode {
     Message,
 }
 
-/// One rendered child line.
-#[derive(Debug, Clone)]
-pub struct Child {
-    pub name: String,
-    pub fs_name: OsString,
-    pub size: i64,
-    pub usage: i64,
-    pub items: i64,
-    pub flag: Flag,
-    /// Index in `current.dirs` when this is a directory.
-    pub dir_index: Option<usize>,
-}
-
-impl Child {
-    fn shown_size(&self, apparent: bool) -> i64 {
-        if apparent { self.size } else { self.usage }
-    }
-}
-
 /// Browser state.
-pub struct Model {
-    tree: Dir,
-    /// Indices from the root to the current directory.
-    path: Vec<usize>,
+struct Model {
+    session: Session,
+    /// Selected row.
     cursor: usize,
-    sort: SortBy,
-    order: Order,
-    filter: String,
     mode: Mode,
-    /// Report apparent size rather than disk usage.
-    pub apparent: bool,
-    pub size_format: SizeFormat,
+    size_format: SizeFormat,
     quit: bool,
-    batch: Option<Batch>,
     confirmation: String,
     exit_after_delete: bool,
     apply_requested: bool,
     message: String,
     dialog_scroll: u16,
-    /// Children in display order, rebuilt only when `listed` is out of date.
-    rows: Vec<Child>,
-    listed: Option<Listed>,
-}
-
-/// Everything the displayed rows depend on, besides the tree itself.
-#[derive(Clone, PartialEq)]
-struct Listed {
-    path: Vec<usize>,
-    filter: String,
-    sort: SortBy,
-    order: Order,
-    apparent: bool,
 }
 
 impl Model {
-    pub fn new(tree: Dir) -> Self {
-        let mut model = Self {
-            tree,
-            path: Vec::new(),
+    fn new(session: Session, size_format: SizeFormat) -> Self {
+        Self {
+            session,
             cursor: 0,
-            sort: SortBy::Usage,
-            order: Order::Descending,
-            filter: String::new(),
             mode: Mode::Browsing,
-            apparent: false,
-            size_format: SizeFormat::Binary,
+            size_format,
             quit: false,
-            batch: None,
             confirmation: String::new(),
             exit_after_delete: false,
             apply_requested: false,
             message: String::new(),
             dialog_scroll: 0,
-            rows: Vec::new(),
-            listed: None,
-        };
-        model.sync_rows();
-        model
-    }
-
-    pub fn set_apparent(&mut self, apparent: bool) {
-        self.apparent = apparent;
-        self.sync_rows();
-    }
-
-    pub fn should_quit(&self) -> bool {
-        self.quit
-    }
-
-    /// Current directory.
-    pub fn current(&self) -> &Dir {
-        let mut dir = &self.tree;
-        for &index in &self.path {
-            dir = &dir.dirs[index];
         }
-        dir
-    }
-
-    /// Current directory path.
-    pub fn current_path(&self) -> PathBuf {
-        let mut path = PathBuf::from(&self.tree.name);
-        let mut dir = &self.tree;
-        for &index in &self.path {
-            dir = &dir.dirs[index];
-            path.push(&*dir.name);
-        }
-        path
-    }
-
-    fn relative_path(&self) -> PathBuf {
-        let mut path = PathBuf::new();
-        let mut dir = &self.tree;
-        for &index in &self.path {
-            dir = &dir.dirs[index];
-            path.push(&*dir.name);
-        }
-        path
-    }
-
-    /// Sorted and filtered children.
-    pub fn rows(&self) -> &[Child] {
-        &self.rows
-    }
-
-    /// Rebuilds the rows if anything they depend on has changed.
-    ///
-    /// Sorting a huge directory takes far longer than drawing a frame, so moving
-    /// the cursor must not repeat it.
-    fn sync_rows(&mut self) {
-        let listed = Listed {
-            path: self.path.clone(),
-            filter: self.filter.clone(),
-            sort: self.sort,
-            order: self.order,
-            apparent: self.apparent,
-        };
-        if self.listed.as_ref() != Some(&listed) {
-            self.rows = self.list();
-            self.listed = Some(listed);
-        }
-    }
-
-    fn list(&self) -> Vec<Child> {
-        let dir = self.current();
-        let needle = self.filter.to_lowercase();
-        let sort = match self.sort {
-            SortBy::Usage | SortBy::ApparentSize => SortBy::size(self.apparent),
-            other => other,
-        };
-
-        dir.sorted(sort, self.order)
-            .into_iter()
-            .filter(|entry| needle.is_empty() || entry.name.to_lowercase().contains(&needle))
-            .map(|entry| Child {
-                name: entry.name.into_owned(),
-                fs_name: entry.fs_name.to_owned(),
-                size: entry.stats.size,
-                usage: entry.stats.usage,
-                items: entry.stats.items,
-                flag: entry.stats.flag,
-                dir_index: entry.dir_index,
-            })
-            .collect()
     }
 
     /// Handles one key press.
-    pub fn on_key(&mut self, key: KeyEvent) {
+    fn on_key(&mut self, key: KeyEvent) {
         let interrupt = key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL;
         match self.mode {
             Mode::Filtering | Mode::Help | Mode::Message if interrupt => {
@@ -222,11 +74,10 @@ impl Model {
                 _ => self.mode = Mode::Browsing,
             },
         }
-        self.sync_rows();
     }
 
     fn browse_key(&mut self, key: KeyEvent) {
-        let last = self.rows.len().saturating_sub(1);
+        let last = self.session.rows().len().saturating_sub(1);
         match key.code {
             KeyCode::Char('q') => self.request_delete(true),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -241,58 +92,52 @@ impl Model {
             KeyCode::PageUp => self.cursor = self.cursor.saturating_sub(10),
 
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => {
-                self.descend(self.rows.get(self.cursor).and_then(|row| row.dir_index))
+                if self.session.enter(self.cursor) {
+                    self.cursor = 0;
+                }
             }
-            KeyCode::Left | KeyCode::Char('h') => self.ascend(),
+            KeyCode::Left | KeyCode::Char('h') => {
+                if let Some(row) = self.session.leave() {
+                    self.cursor = row;
+                }
+            }
 
-            KeyCode::Char('s') => self.set_sort(SortBy::Usage),
-            KeyCode::Char('n') => self.set_sort(SortBy::Name),
-            KeyCode::Char('C') => self.set_sort(SortBy::ItemCount),
-            KeyCode::Char('m') => self.set_sort(SortBy::Mtime),
-            KeyCode::Char('a') => self.apparent = !self.apparent,
-            KeyCode::Char('d') | KeyCode::Delete => {
-                if let Some(row) = self.rows.get(self.cursor).cloned() {
-                    self.toggle_delete(&row);
-                }
-            }
-            KeyCode::Char('u') => {
-                if let Some(batch) = &mut self.batch {
-                    batch.clear();
-                }
-            }
+            KeyCode::Char('s') => self.sort_by(SortBy::Usage),
+            KeyCode::Char('n') => self.sort_by(SortBy::Name),
+            KeyCode::Char('C') => self.sort_by(SortBy::ItemCount),
+            KeyCode::Char('m') => self.sort_by(SortBy::Mtime),
+            KeyCode::Char('a') => self.session.toggle_apparent(),
+            KeyCode::Char('d') | KeyCode::Delete => self.toggle_mark(),
+            KeyCode::Char('u') => self.session.clear_marks(),
             KeyCode::Char('x') => self.request_delete(false),
 
             KeyCode::Char('/') => {
                 self.mode = Mode::Filtering;
-                self.filter.clear();
+                self.session.set_filter(String::new());
             }
             KeyCode::Char('?') => self.mode = Mode::Help,
             _ => {}
         }
     }
 
-    fn toggle_delete(&mut self, row: &Child) {
-        let path = self.relative_path().join(&row.fs_name);
-        match &mut self.batch {
-            Some(batch) => {
-                let usage = if row.flag == Flag::HardLink {
-                    0
-                } else {
-                    row.usage
-                };
-                if let Err(err) = batch.toggle(&path, usage) {
-                    self.show_message(format!("Cannot mark entry: {err}"));
-                }
-            }
-            None => self.show_message(
+    fn sort_by(&mut self, sort: SortBy) {
+        self.session.sort_by(sort);
+        self.cursor = 0;
+    }
+
+    fn toggle_mark(&mut self) {
+        if self.session.marks().is_none() {
+            self.show_message(
                 "This browser is read-only; deletion is disabled (saved report or failed rescan)."
                     .into(),
-            ),
+            );
+        } else if let Err(err) = self.session.toggle_mark(self.cursor) {
+            self.show_message(format!("Cannot mark entry: {err}"));
         }
     }
 
     fn request_delete(&mut self, exiting: bool) {
-        if self.batch.as_ref().is_some_and(|batch| batch.len() > 0) {
+        if self.session.marks().is_some_and(|marks| marks.len() > 0) {
             self.confirmation.clear();
             self.dialog_scroll = 0;
             self.exit_after_delete = exiting;
@@ -332,200 +177,76 @@ impl Model {
         self.mode = Mode::Message;
     }
 
-    fn replace_tree(&mut self, tree: Dir) {
-        let path = self.relative_path();
-        self.tree = tree;
-        self.path.clear();
-        for name in path.components() {
-            let Some(index) = self
-                .current()
-                .dirs
-                .iter()
-                .position(|dir| *dir.name == *name.as_os_str())
-            else {
-                break;
-            };
-            self.path.push(index);
-        }
-        self.listed = None;
-        self.sync_rows();
-        self.cursor = self.cursor.min(self.rows().len().saturating_sub(1));
-    }
-
     fn filter_key(&mut self, key: KeyEvent) {
+        let mut filter = self.session.filter().to_owned();
         match key.code {
             KeyCode::Esc => {
-                self.filter.clear();
+                filter.clear();
                 self.mode = Mode::Browsing;
             }
             KeyCode::Enter => self.mode = Mode::Browsing,
             KeyCode::Backspace => {
-                self.filter.pop();
+                filter.pop();
             }
             KeyCode::Char(c)
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                self.filter.push(c);
+                filter.push(c);
             }
             _ => {}
         }
-        self.sync_rows();
-        self.cursor = self.cursor.min(self.rows().len().saturating_sub(1));
+        self.session.set_filter(filter);
+        self.clamp_cursor();
     }
 
-    fn set_sort(&mut self, sort: SortBy) {
-        if self.sort == sort {
-            self.order = self.order.reversed();
+    /// Keeps the cursor on a row after the list has changed.
+    fn clamp_cursor(&mut self) {
+        let last = self.session.rows().len().saturating_sub(1);
+        self.cursor = self.cursor.min(last);
+    }
+
+    /// Shows the outcome of a deletion, or leaves if that was requested.
+    fn finish_apply(&mut self, applied: Applied) {
+        let (message, succeeded) = self.session.finish_apply(applied);
+        self.clamp_cursor();
+        if succeeded && self.exit_after_delete {
+            self.quit = true;
         } else {
-            self.sort = sort;
-            self.order = Order::Descending;
-        }
-        self.cursor = 0;
-    }
-
-    fn descend(&mut self, index: Option<usize>) {
-        if let Some(index) = index {
-            self.path.push(index);
-            self.cursor = 0;
-            self.filter.clear();
-        }
-    }
-
-    fn ascend(&mut self) {
-        if let Some(leaving) = self.path.pop() {
-            self.filter.clear();
-            self.sync_rows();
-            self.cursor = self
-                .rows
-                .iter()
-                .position(|row| row.dir_index == Some(leaving))
-                .unwrap_or(0);
+            self.show_message(message);
         }
     }
 }
 
-/// Runs the browser and restores the terminal on exit.
-pub fn run(
-    tree: Dir,
-    apparent: bool,
-    size_format: SizeFormat,
-    refresh: Option<Refresh>,
-) -> io::Result<Flag> {
-    let mut model = Model::new(tree);
-    model.set_apparent(apparent);
-    model.size_format = size_format;
-    if refresh.is_some() {
-        model.batch = Some(Batch::new(std::path::Path::new(&model.tree.name))?);
-    }
-
-    let mut terminal = enter()?;
-    let result = event_loop(&mut terminal, &mut model, refresh);
-    leave(&mut terminal)?;
-    result.map(|()| model.tree.stats.flag)
+/// Runs the browser and restores the terminal on exit. Returns the final state
+/// of the tree.
+pub fn run(session: Session, size_format: SizeFormat) -> io::Result<Flag> {
+    let mut model = Model::new(session, size_format);
+    let result = ratatui::try_init().and_then(|mut terminal| event_loop(&mut terminal, &mut model));
+    let restored = ratatui::try_restore();
+    result.and(restored)?;
+    Ok(model.session.tree().stats.flag)
 }
 
-fn enter() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
-    enable_raw_mode()?;
-    let result = (|| {
-        let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen)?;
-        Terminal::new(CrosstermBackend::new(stdout))
-    })();
-    if result.is_err() {
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
-    }
-    result
-}
-
-fn leave(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()
-}
-
-fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    model: &mut Model,
-    mut refresh: Option<Refresh>,
-) -> io::Result<()> {
-    struct Completed {
-        batch: Batch,
-        deleted: io::Result<usize>,
-        tree: io::Result<Dir>,
-        refresh: Refresh,
-    }
+fn event_loop(terminal: &mut DefaultTerminal, model: &mut Model) -> io::Result<()> {
     std::thread::scope(|scope| {
-        let mut worker: Option<std::thread::ScopedJoinHandle<'_, Completed>> = None;
+        let mut worker: Option<std::thread::ScopedJoinHandle<'_, Applied>> = None;
         loop {
-            if worker.as_ref().is_some_and(|worker| worker.is_finished()) {
-                let completed = worker
-                    .take()
-                    .expect("finished worker")
-                    .join()
-                    .map_err(|_| {
-                        io::Error::other("Deletion worker panicked; filesystem may have changed")
-                    })?;
-                model.batch = Some(completed.batch);
-                refresh = Some(completed.refresh);
-                let mut message = match &completed.deleted {
-                    Ok(count) => format!("Permanently deleted {count} marked entries."),
-                    Err(err) => format!("Deletion failed: {err}"),
-                };
-                let refreshed = match completed.tree {
-                    Ok(tree) => {
-                        let complete = !tree.stats.flag.is_incomplete();
-                        if let Some(batch) = &mut model.batch {
-                            batch.update_estimates(&tree);
-                        }
-                        model.replace_tree(tree);
-                        if !complete {
-                            message.push_str("\nRescan incomplete: unreadable paths were skipped.");
-                        }
-                        complete
-                    }
-                    Err(err) => {
-                        message.push_str(&format!(
-                        "\nRescan failed: {err}. Displayed totals are stale; deletion is disabled. Quit and scan again."
-                    ));
-                        model.batch = None;
-                        model.tree.stats.mark_child_unreadable();
-                        false
-                    }
-                };
-                if completed.deleted.is_ok() && refreshed && model.exit_after_delete {
-                    model.quit = true;
-                } else {
-                    model.show_message(message);
-                }
+            if let Some(finished) = worker.take_if(|worker| worker.is_finished()) {
+                let applied = finished.join().map_err(|_| {
+                    io::Error::other("Deletion worker panicked; filesystem may have changed")
+                })?;
+                model.finish_apply(applied);
             }
-            if model.should_quit() {
+            if model.quit {
                 return Ok(());
             }
-            if model.apply_requested {
-                model.apply_requested = false;
-                let mut batch = model.batch.take().expect("live deletion batch");
-                let mut refresh = refresh.take().expect("live scanner");
-                worker = Some(scope.spawn(move || {
-                    let deleted = batch.apply();
-                    let tree = batch
-                        .validate_root()
-                        .and_then(|()| refresh())
-                        .and_then(|tree| {
-                            batch.validate_root()?;
-                            Ok(tree)
-                        });
-                    Completed {
-                        batch,
-                        deleted,
-                        tree,
-                        refresh,
-                    }
-                }));
+            if std::mem::take(&mut model.apply_requested) {
+                let live = model.session.start_apply().expect("live session");
+                worker = Some(scope.spawn(move || live.apply()));
             }
-            terminal.draw(|frame| view(frame, model))?;
+            terminal.draw(|frame| view::draw(frame, model))?;
 
             if (worker.is_none() || event::poll(Duration::from_millis(50))?)
                 && let Event::Key(key) = event::read()?
@@ -537,317 +258,11 @@ fn event_loop(
     })
 }
 
-fn view(frame: &mut ratatui::Frame, model: &Model) {
-    if model.mode == Mode::Deleting {
-        overlay(
-            frame,
-            "Working",
-            vec![
-                Line::from("Permanently deleting marked entries, then rescanning..."),
-                Line::from("Please wait. This operation cannot be undone."),
-            ],
-        );
-        return;
-    }
-    let areas = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(1),
-        ])
-        .split(frame.area());
-
-    header(frame, areas[0], model);
-    listing(frame, areas[1], model);
-    footer(frame, areas[2], model);
-
-    if model.mode == Mode::Help {
-        overlay(frame, "Keys", help_text());
-    } else if model.mode == Mode::ConfirmDelete {
-        let batch = model.batch.as_ref().expect("confirmation has a batch");
-        let mut lines = vec![
-            Line::from("PERMANENT deletion. No Trash and no undo."),
-            Line::from("Folders include ALL contents, even filtered/unscanned entries."),
-            Line::from(format!(
-                "{} marked entries; estimated release: ~{}",
-                batch.len(),
-                format_size(batch.usage(), model.size_format),
-            )),
-            Line::from("Estimate is scanned allocation, not guaranteed free space."),
-            Line::from("Hard links, snapshots and shared blocks can retain storage."),
-            Line::from(""),
-        ];
-        lines.extend(
-            batch
-                .paths()
-                .map(|path| Line::from(escape_name(&format!("{:?}", batch.root().join(path))))),
-        );
-        overlay_scrolled(
-            frame,
-            "Review permanent deletion",
-            lines,
-            model.dialog_scroll,
-            Some(format!(
-                "Type DELETE: {} | Enter apply | Esc cancel | PgUp/PgDn review",
-                model.confirmation,
-            )),
-        );
-    } else if model.mode == Mode::Message {
-        overlay_scrolled(
-            frame,
-            "Result",
-            model
-                .message
-                .lines()
-                .map(|line| Line::from(escape_name(line)))
-                .collect(),
-            model.dialog_scroll,
-            Some("PgUp/PgDn scroll | Any other key closes".into()),
-        );
-    }
-}
-
-fn header(frame: &mut ratatui::Frame, area: Rect, model: &Model) {
-    let dir = model.current();
-    let total = dir.stats.shown_size(model.apparent);
-    let sort = match model.sort {
-        SortBy::Usage | SortBy::ApparentSize => "size",
-        SortBy::Name => "name",
-        SortBy::ItemCount => "items",
-        SortBy::Mtime => "mtime",
-    };
-    let arrow = if model.order == Order::Descending {
-        "↓"
-    } else {
-        "↑"
-    };
-
-    let left = format!(
-        " {} — {}, {} items",
-        escape_name(&model.current_path().to_string_lossy()),
-        format_size(total, model.size_format),
-        format_number(dir.stats.items)
-    );
-
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(left, Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw("   "),
-            Span::styled(
-                format!("{sort} {arrow}"),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]))
-        .style(Style::default().bg(Color::Rgb(30, 30, 40))),
-        area,
-    );
-}
-
-fn listing(frame: &mut ratatui::Frame, area: Rect, model: &Model) {
-    let rows = model.rows();
-    let parent = model.relative_path();
-    let largest = rows
-        .iter()
-        .map(|row| row.shown_size(model.apparent))
-        .max()
-        .unwrap_or(0)
-        .max(1);
-
-    // Build only the lines that fit, ending at the cursor once it leaves the
-    // first page.
-    let height = usize::from(area.height);
-    let first = (model.cursor + 1).saturating_sub(height).min(rows.len());
-    let visible = &rows[first..rows.len().min(first + height)];
-    let table_rows: Vec<Row> = visible
-        .iter()
-        .map(|row| {
-            let size = row.shown_size(model.apparent);
-            let share = (size as f64 / largest as f64).clamp(0.0, 1.0);
-            let filled = (share * BAR_WIDTH as f64).round() as usize;
-
-            let escaped = escape_name(&row.name);
-            let marked = model
-                .batch
-                .as_ref()
-                .is_some_and(|batch| batch.covers(&parent.join(&row.fs_name)));
-            let marker = if marked {
-                Span::styled(
-                    "D",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::raw(" ")
-            };
-            let name = if row.dir_index.is_some() {
-                Span::styled(
-                    format!("/{escaped}"),
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )
-            } else {
-                Span::raw(escaped)
-            };
-
-            Row::new(vec![
-                Line::from(marker),
-                Line::from(Span::styled(
-                    row.flag.as_char().to_string(),
-                    Style::default().fg(Color::Red),
-                )),
-                Line::from(Span::styled(
-                    format!("{:>10}", format_size(size, model.size_format)),
-                    Style::default().fg(Color::Yellow),
-                )),
-                Line::from(vec![
-                    Span::styled("█".repeat(filled), Style::default().fg(Color::Green)),
-                    Span::styled(
-                        "░".repeat(BAR_WIDTH - filled),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]),
-                Line::from(Span::styled(
-                    format!("{:>4.0}%", share * 100.0),
-                    Style::default().fg(Color::DarkGray),
-                )),
-                Line::from(Span::styled(
-                    format!("{:>7}", format_count(row.items)),
-                    Style::default().fg(Color::DarkGray),
-                )),
-                Line::from(name),
-            ])
-        })
-        .collect();
-
-    let mut state = TableState::default().with_selected(Some(model.cursor.saturating_sub(first)));
-    frame.render_stateful_widget(
-        Table::new(
-            table_rows,
-            [
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(10),
-                Constraint::Length(BAR_WIDTH as u16),
-                Constraint::Length(5),
-                Constraint::Length(7),
-                Constraint::Min(10),
-            ],
-        )
-        .row_highlight_style(Style::default().bg(Color::Rgb(50, 50, 70)))
-        .column_spacing(1),
-        area,
-        &mut state,
-    );
-}
-
-fn footer(frame: &mut ratatui::Frame, area: Rect, model: &Model) {
-    let text = if model.mode == Mode::Filtering {
-        format!(" /{}", escape_name(&model.filter))
-    } else if model.mode == Mode::Browsing {
-        match &model.batch {
-            Some(batch) if batch.len() > 0 => format!(
-                " D: {} marked | ~{} potential release | d toggle  x apply  u clear  q review & quit  ? help",
-                batch.len(),
-                format_size(batch.usage(), model.size_format),
-            ),
-            Some(_) => {
-                " ↑↓ move  → enter  ← up  d mark delete  x apply  / filter  ? help  q quit".into()
-            }
-            None => " READ-ONLY | ↑↓ move  → enter  ← up  / filter  ? help  q quit".into(),
-        }
-    } else {
-        " Deletion requires typing DELETE; Esc cancels. Marks alone never delete files.".into()
-    };
-    frame.render_widget(
-        Paragraph::new(text).style(Style::default().fg(Color::Gray)),
-        area,
-    );
-}
-
-fn overlay(frame: &mut ratatui::Frame, title: &str, lines: Vec<Line<'static>>) {
-    overlay_scrolled(frame, title, lines, 0, None);
-}
-
-fn overlay_scrolled(
-    frame: &mut ratatui::Frame,
-    title: &str,
-    lines: Vec<Line<'static>>,
-    scroll: u16,
-    prompt: Option<String>,
-) {
-    let width = 90.min(frame.area().width.saturating_sub(2));
-    let inner_width = usize::from(width.saturating_sub(2)).max(1);
-    let content_height: usize = lines
-        .iter()
-        .map(|line| line.width().max(1).div_ceil(inner_width))
-        .sum();
-    let prompt_height = prompt.as_ref().map_or(0, |prompt| {
-        prompt.chars().count().div_ceil(inner_width) as u16 + 1
-    });
-    let height = (content_height.saturating_add(2).min(u16::MAX as usize) as u16)
-        .saturating_add(prompt_height)
-        .min(frame.area().height);
-    let area = Rect {
-        x: (frame.area().width.saturating_sub(width)) / 2,
-        y: (frame.area().height.saturating_sub(height)) / 2,
-        width,
-        height,
-    };
-
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(title.to_string());
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let parts =
-        Layout::vertical([Constraint::Min(0), Constraint::Length(prompt_height)]).split(inner);
-    let max_scroll = content_height
-        .saturating_sub(parts[0].height as usize)
-        .min(u16::MAX as usize) as u16;
-    frame.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll.min(max_scroll), 0)),
-        parts[0],
-    );
-    if let Some(prompt) = prompt {
-        frame.render_widget(
-            Paragraph::new(prompt)
-                .wrap(Wrap { trim: false })
-                .style(Style::default().fg(Color::Yellow)),
-            parts[1],
-        );
-    }
-}
-
-fn help_text() -> Vec<Line<'static>> {
-    [
-        "↑/k ↓/j     move          g/G   top/bottom",
-        "→/l/Enter   enter dir     ←/h   parent dir",
-        "s           sort by size  n     sort by name",
-        "C           sort by count m     sort by mtime",
-        "            (repeat a sort key to reverse it)",
-        "a           apparent size vs disk usage",
-        "/           filter by name, Esc clears",
-        "d/Delete    mark/unmark for permanent deletion",
-        "x           review and apply marked deletions",
-        "u           clear all deletion marks",
-        "D           marked (or inside a marked folder)",
-        "q           review pending deletions, then quit",
-        "            Esc cancels; u then q discards marks",
-        "            Saved reports are read-only",
-    ]
-    .into_iter()
-    .map(Line::from)
-    .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::Stats;
+    use crate::tree::{Dir, Order, Stats};
+    use std::path::PathBuf;
 
     fn press(model: &mut Model, code: KeyCode) {
         model.on_key(KeyEvent::new(code, KeyModifiers::NONE));
@@ -881,22 +296,35 @@ mod tests {
         root
     }
 
+    fn browse(tree: Dir) -> Model {
+        let session = Session::new(tree, false, None).unwrap();
+        Model::new(session, SizeFormat::Binary)
+    }
+
     fn model() -> Model {
-        Model::new(sample())
+        browse(sample())
     }
 
     fn live_model(root: &std::path::Path) -> Model {
-        let tree = crate::scan::run(
-            root,
-            &crate::filter::Filters::default(),
-            crate::scan::Options::default(),
-            &crate::scan::Progress::default(),
-            1,
-        )
-        .unwrap();
-        let mut model = Model::new(tree);
-        model.batch = Some(Batch::new(root).unwrap());
-        model
+        let root = root.to_owned();
+        let rescan = move || {
+            crate::scan::run(
+                &root,
+                &crate::filter::Filters::default(),
+                crate::scan::Options::default(),
+                &crate::scan::Progress::default(),
+                1,
+            )
+        };
+        let tree = rescan().unwrap();
+        let session = Session::new(tree, false, Some(Box::new(rescan))).unwrap();
+        Model::new(session, SizeFormat::Binary)
+    }
+
+    /// Applies the marks as the event loop does.
+    fn apply(model: &mut Model) {
+        let live = model.session.start_apply().unwrap();
+        model.finish_apply(live.apply());
     }
 
     fn type_text(model: &mut Model, text: &str) {
@@ -911,7 +339,7 @@ mod tests {
         std::fs::write(root.path().join("file"), "data").unwrap();
         let mut model = live_model(root.path());
         press(&mut model, KeyCode::Char('d'));
-        assert_eq!(model.batch.as_ref().unwrap().len(), 1);
+        assert_eq!(model.session.marks().unwrap().len(), 1);
         assert!(root.path().join("file").exists());
         let screen = render(&model, 120, 12);
         assert!(
@@ -933,7 +361,7 @@ mod tests {
         assert!(!model.apply_requested);
         press(&mut model, KeyCode::Esc);
         assert_eq!(model.mode, Mode::Browsing);
-        assert_eq!(model.batch.as_ref().unwrap().len(), 1);
+        assert_eq!(model.session.marks().unwrap().len(), 1);
 
         press(&mut model, KeyCode::Char('x'));
         assert!(model.confirmation.is_empty());
@@ -959,14 +387,14 @@ mod tests {
         let mut model = live_model(root.path());
         press(&mut model, KeyCode::Char('d'));
         press(&mut model, KeyCode::Char('q'));
-        assert!(!model.should_quit());
+        assert!(!model.quit);
         assert!(model.exit_after_delete);
         assert_eq!(model.mode, Mode::ConfirmDelete);
         press(&mut model, KeyCode::Esc);
         press(&mut model, KeyCode::Char('u'));
-        assert_eq!(model.batch.as_ref().unwrap().len(), 0);
+        assert_eq!(model.session.marks().unwrap().len(), 0);
         press(&mut model, KeyCode::Char('q'));
-        assert!(model.should_quit());
+        assert!(model.quit);
         assert!(root.path().join("file").exists());
     }
 
@@ -976,7 +404,7 @@ mod tests {
         press(&mut model, KeyCode::Char('d'));
         assert_eq!(model.mode, Mode::Message);
         assert!(model.message.contains("read-only"));
-        assert!(model.batch.is_none());
+        assert!(model.session.marks().is_none());
         assert!(!model.apply_requested);
         press(&mut model, KeyCode::Esc);
         press(&mut model, KeyCode::Char('x'));
@@ -995,9 +423,9 @@ mod tests {
         type_text(&mut model, "bad");
         press(&mut model, KeyCode::Enter);
         press(&mut model, KeyCode::Char('d'));
-        let batch = model.batch.as_mut().unwrap();
-        assert!(batch.covers(std::path::Path::new(name)));
-        batch.apply().unwrap();
+        let marks = model.session.marks().unwrap();
+        assert!(marks.covers(std::path::Path::new(name)));
+        apply(&mut model);
         assert!(!root.path().join(name).exists());
         assert!(root.path().join("keep").exists());
     }
@@ -1008,13 +436,13 @@ mod tests {
         std::fs::create_dir(root.path().join("folder")).unwrap();
         std::fs::write(root.path().join("folder/file"), "data").unwrap();
         let mut model = live_model(root.path());
-        let expected_usage = model.rows()[0].usage;
+        let expected_usage = model.session.rows()[0].stats.usage;
         press(&mut model, KeyCode::Right);
         press(&mut model, KeyCode::Char('d'));
         press(&mut model, KeyCode::Left);
         press(&mut model, KeyCode::Char('d'));
-        assert_eq!(model.batch.as_ref().unwrap().len(), 1);
-        assert_eq!(model.batch.as_ref().unwrap().usage(), expected_usage);
+        assert_eq!(model.session.marks().unwrap().len(), 1);
+        assert_eq!(model.session.marks().unwrap().usage(), expected_usage);
         press(&mut model, KeyCode::Right);
         let screen = render(&model, 120, 12);
         assert!(
@@ -1022,8 +450,8 @@ mod tests {
                 .lines()
                 .any(|line| line.contains("file") && line.contains('D'))
         );
-        model.apparent = true;
-        assert_eq!(model.batch.as_ref().unwrap().usage(), expected_usage);
+        press(&mut model, KeyCode::Char('a'));
+        assert_eq!(model.session.marks().unwrap().usage(), expected_usage);
     }
 
     #[test]
@@ -1032,18 +460,16 @@ mod tests {
         std::fs::create_dir(root.path().join("folder")).unwrap();
         std::fs::write(root.path().join("folder/file"), "data").unwrap();
         let mut model = live_model(root.path());
-        let old_items = model.tree.stats.items;
-        let old_usage = model.tree.stats.usage;
+        let old_items = model.session.tree().stats.items;
+        let old_usage = model.session.tree().stats.usage;
         press(&mut model, KeyCode::Right);
         press(&mut model, KeyCode::Char('d'));
-        model.batch.as_mut().unwrap().apply().unwrap();
-        let refreshed = live_model(root.path()).tree;
-        model.replace_tree(refreshed);
-        assert!(model.current_path().ends_with("folder"));
-        assert!(model.rows().is_empty());
-        assert_eq!(model.tree.stats.items, old_items - 1);
-        assert!(model.tree.stats.usage < old_usage);
-        assert_eq!(model.current().stats.flag, Flag::Empty);
+        apply(&mut model);
+        assert!(model.session.current_path().ends_with("folder"));
+        assert!(model.session.rows().is_empty());
+        assert_eq!(model.session.tree().stats.items, old_items - 1);
+        assert!(model.session.tree().stats.usage < old_usage);
+        assert_eq!(model.session.current().stats.flag, Flag::Empty);
     }
 
     #[test]
@@ -1065,7 +491,7 @@ mod tests {
     #[test]
     fn opens_on_the_largest_child() {
         let model = model();
-        let rows = model.rows();
+        let rows = model.session.rows();
         assert_eq!(rows[0].name, "big.bin", "8k beats docs' 6k");
         assert_eq!(model.cursor, 0, "and the cursor starts on it");
     }
@@ -1073,17 +499,20 @@ mod tests {
     #[test]
     fn navigation_descends_and_returns_to_the_directory_it_left() {
         let mut model = model();
-        while model.rows().get(model.cursor).map(|r| r.name.as_str()) != Some("docs") {
-            press(&mut model, KeyCode::Down);
-        }
+        press(&mut model, KeyCode::Down);
+        assert_eq!(model.session.rows()[model.cursor].name, "docs");
         press(&mut model, KeyCode::Right);
 
-        assert!(model.current_path().ends_with("docs"));
-        assert!(model.rows().iter().any(|r| r.name == "notes.md"));
+        assert!(model.session.current_path().ends_with("docs"));
+        assert!(model.session.rows().iter().any(|r| r.name == "notes.md"));
 
         press(&mut model, KeyCode::Left);
         assert_eq!(
-            model.rows().get(model.cursor).map(|r| r.name.as_str()),
+            model
+                .session
+                .rows()
+                .get(model.cursor)
+                .map(|r| r.name.as_str()),
             Some("docs"),
             "coming back up lands on the directory just left"
         );
@@ -1092,27 +521,74 @@ mod tests {
     #[test]
     fn entering_a_file_does_nothing() {
         let mut model = model();
-        assert_eq!(model.rows()[model.cursor].name, "big.bin");
+        assert_eq!(model.session.rows()[model.cursor].name, "big.bin");
         press(&mut model, KeyCode::Right);
-        assert_eq!(model.current_path(), PathBuf::from("/tmp/sample"));
+        assert_eq!(model.session.current_path(), PathBuf::from("/tmp/sample"));
     }
 
     #[test]
     fn repeating_a_sort_key_reverses_it() {
         let mut model = model();
-        assert_eq!(model.rows()[0].name, "big.bin");
+        assert_eq!(model.session.rows()[0].name, "big.bin");
 
         press(&mut model, KeyCode::Char('s'));
-        assert_eq!(model.order, Order::Ascending);
-        assert_eq!(model.rows()[0].name, "empty", "smallest first now");
+        assert_eq!(model.session.sort().1, Order::Ascending);
+        assert_eq!(model.session.rows()[0].name, "empty", "smallest first now");
 
         press(&mut model, KeyCode::Char('n'));
-        assert_eq!(model.sort, SortBy::Name);
+        assert_eq!(model.session.sort().0, SortBy::Name);
         assert_eq!(
-            model.order,
+            model.session.sort().1,
             Order::Descending,
             "a different sort key resets the direction"
         );
+    }
+
+    #[test]
+    fn every_sort_key_selects_its_field_and_the_header_names_it() {
+        for (key, field, title) in [
+            ('s', SortBy::Usage, "size ↑"),
+            ('n', SortBy::Name, "name ↓"),
+            ('C', SortBy::ItemCount, "items ↓"),
+            ('m', SortBy::Mtime, "mtime ↓"),
+        ] {
+            let mut model = model();
+            press(&mut model, KeyCode::Down);
+            press(&mut model, KeyCode::Char(key));
+            assert_eq!(model.session.sort().0, field);
+            assert_eq!(model.cursor, 0);
+            let screen = render(&model, 100, 10);
+            assert!(screen.contains(title), "{screen}");
+        }
+    }
+
+    #[test]
+    fn the_footer_shows_marks_only_when_there_are_some() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), "data").unwrap();
+        let mut model = live_model(root.path());
+        assert!(!render(&model, 100, 10).contains("marked"));
+        press(&mut model, KeyCode::Char('d'));
+        assert!(render(&model, 100, 10).contains("1 marked"));
+    }
+
+    #[test]
+    fn only_a_successful_deletion_exits_and_only_when_asked_to() {
+        for (key, root_vanishes, quits) in
+            [('q', false, true), ('x', false, false), ('q', true, false)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("file"), "data").unwrap();
+            let mut model = live_model(root.path());
+            press(&mut model, KeyCode::Char('d'));
+            press(&mut model, KeyCode::Char(key));
+            if root_vanishes {
+                std::fs::remove_dir_all(root.path()).unwrap();
+            }
+            apply(&mut model);
+            assert_eq!(model.quit, quits);
+            assert_eq!(model.mode == Mode::Message, !quits);
+        }
     }
 
     #[test]
@@ -1120,27 +596,32 @@ mod tests {
         let mut root = Dir::new("root");
         root.push_file("sparse", Stats::file(8192, 0, 0));
         root.push_file("allocated", Stats::file(1024, 4096, 0));
-        let mut model = Model::new(root);
+        let mut model = browse(root);
 
-        assert_eq!(model.rows()[0].name, "allocated");
+        assert_eq!(model.session.rows()[0].name, "allocated");
         press(&mut model, KeyCode::Char('a'));
-        assert_eq!(model.rows()[0].name, "sparse");
+        assert_eq!(model.session.rows()[0].name, "sparse");
     }
 
     #[test]
     fn the_filter_narrows_and_escape_restores() {
         let mut model = model();
-        let total = model.rows().len();
+        let total = model.session.rows().len();
 
         press(&mut model, KeyCode::Char('/'));
         for c in "big".chars() {
             press(&mut model, KeyCode::Char(c));
         }
-        assert_eq!(model.rows().len(), 1);
-        assert_eq!(model.rows()[0].name, "big.bin");
+        assert_eq!(model.session.rows().len(), 1);
+        assert_eq!(model.session.rows()[0].name, "big.bin");
+
+        press(&mut model, KeyCode::Char('x'));
+        assert!(model.session.rows().is_empty());
+        press(&mut model, KeyCode::Backspace);
+        assert_eq!(model.session.rows().len(), 1);
 
         press(&mut model, KeyCode::Esc);
-        assert_eq!(model.rows().len(), total, "Esc clears the filter");
+        assert_eq!(model.session.rows().len(), total, "Esc clears the filter");
         assert_eq!(model.mode, Mode::Browsing);
     }
 
@@ -1152,8 +633,8 @@ mod tests {
             press(&mut model, KeyCode::Char(opener));
             assert_ne!(model.mode, Mode::Browsing);
             model.on_key(interrupt);
-            assert!(model.should_quit(), "after {opener}");
-            assert!(model.filter.is_empty());
+            assert!(model.quit, "after {opener}");
+            assert!(model.session.filter().is_empty());
         }
     }
 
@@ -1163,7 +644,7 @@ mod tests {
         for index in 0..100 {
             root.push_file(format!("file{index:03}"), Stats::file(1, 1, 0));
         }
-        let mut model = Model::new(root);
+        let mut model = browse(root);
         press(&mut model, KeyCode::Char('n'));
         press(&mut model, KeyCode::Char('n'));
         let screen = render(&model, 100, 12);
@@ -1176,13 +657,22 @@ mod tests {
     }
 
     #[test]
+    fn narrowing_the_list_keeps_the_cursor_on_it() {
+        let mut model = model();
+        press(&mut model, KeyCode::End);
+        press(&mut model, KeyCode::Char('/'));
+        type_text(&mut model, "big");
+        assert_eq!(model.cursor, 0);
+    }
+
+    #[test]
     fn filtering_is_case_insensitive() {
         let mut model = model();
         press(&mut model, KeyCode::Char('/'));
         for c in "BIG".chars() {
             press(&mut model, KeyCode::Char(c));
         }
-        assert_eq!(model.rows().len(), 1);
+        assert_eq!(model.session.rows().len(), 1);
     }
 
     #[test]
@@ -1200,7 +690,7 @@ mod tests {
         for _ in 0..50 {
             press(&mut model, KeyCode::Down);
         }
-        assert_eq!(model.cursor, model.rows().len() - 1);
+        assert_eq!(model.cursor, model.session.rows().len() - 1);
 
         for _ in 0..50 {
             press(&mut model, KeyCode::Up);
@@ -1211,8 +701,8 @@ mod tests {
     /// Renders one frame off-screen as plain text.
     fn render(model: &Model, width: u16, height: u16) -> String {
         let mut terminal =
-            Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| view(frame, model)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| view::draw(frame, model)).unwrap();
 
         terminal
             .backend()
@@ -1245,11 +735,11 @@ mod tests {
         let small = screen.lines().find(|l| l.contains("small.txt")).unwrap();
         assert_eq!(
             big.matches('█').count(),
-            BAR_WIDTH,
+            view::BAR_WIDTH,
             "largest fills it: {big}"
         );
         assert!(
-            small.matches('█').count() < BAR_WIDTH / 2,
+            small.matches('█').count() < view::BAR_WIDTH / 2,
             "1 KiB against 8 KiB should be a short bar: {small}"
         );
         assert!(big.contains("100%") && small.contains("12%"), "{screen}");
@@ -1259,7 +749,7 @@ mod tests {
     fn rendered_names_escape_terminal_controls() {
         let mut root = Dir::new("/tmp/root\n\u{202e}");
         root.push_file("bad\u{1b}\r\u{7f}", Stats::file(8, 8, 0));
-        let model = Model::new(root);
+        let model = browse(root);
 
         let screen = render(&model, 100, 10);
         assert!(screen.contains(r"/tmp/root\n\u{202e}"), "{screen:?}");
@@ -1291,8 +781,8 @@ mod tests {
     #[test]
     fn quitting_sets_the_flag() {
         let mut model = model();
-        assert!(!model.should_quit());
+        assert!(!model.quit);
         press(&mut model, KeyCode::Char('q'));
-        assert!(model.should_quit());
+        assert!(model.quit);
     }
 }

@@ -6,6 +6,7 @@ mod format;
 mod output;
 mod report;
 mod scan;
+mod session;
 mod tree;
 mod tui;
 
@@ -23,6 +24,7 @@ use filter::{Filters, TimeWindow, TypeFilter};
 use format::{SizeFormat, escape_name, format_number, format_size};
 use output::Printer;
 use scan::{Options, Progress};
+use session::Session;
 
 /// The allocator of musl, used by the released binaries, serializes the workers.
 #[cfg(target_env = "musl")]
@@ -244,7 +246,7 @@ fn run(cli: &Cli) -> Fallible {
 
     if cli.interactive() {
         let flag = tree.stats.flag;
-        let refresh: Option<tui::Refresh> = if cli.input_file.is_none() {
+        let rescan: Option<session::Rescan> = if cli.input_file.is_none() {
             let root = PathBuf::from(&tree.name);
             let filters = build_filters(cli, &root)?;
             let options = scan_options(cli);
@@ -255,7 +257,8 @@ fn run(cli: &Cli) -> Fallible {
         } else {
             None
         };
-        let final_flag = tui::run(tree, cli.show_apparent_size, size_format, refresh)?;
+        let session = Session::new(tree, cli.show_apparent_size, rescan)?;
+        let final_flag = tui::run(session, size_format)?;
         return ensure_complete(if flag.is_incomplete() {
             flag
         } else {
