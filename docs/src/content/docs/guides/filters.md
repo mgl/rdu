@@ -63,7 +63,8 @@ rdu --until 2026-08-31T18:00:00+02:00 .
 ```
 
 `--max-age` and `--min-age` take a duration in `y`, `mo`, `w`, `d`, `h`, `m` and
-`s`. Fractions such as `1.5h` are accepted, a year is 365 days and a month is 30 days.
+`s`, from the largest unit to the smallest. Fractions such as `1.5h` are accepted, a
+year is 365 days and a month is 30 days.
 
 ```sh
 rdu --max-age 7d .         # modified within the last seven days
