@@ -49,9 +49,6 @@ jobs:
           sudo apt-get install --yes musl-tools
         env:
           TARGET: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
       - name: Check release version
         if: github.ref_type == 'tag'
         run: |
