@@ -1,0 +1,8 @@
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # GitHub's own actions may follow a major version tag.
+        "actions/*": ref-pin
+        "github/*": ref-pin
+        "*": hash-pin

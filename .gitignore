@@ -26,6 +26,8 @@ rustc-ice-*.txt
 test-data/
 bench-data/
 
+__pycache__/
+
 # Documentation site
 docs/.astro/
 docs/dist/

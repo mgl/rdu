@@ -457,6 +457,16 @@ mod tests {
     }
 
     #[test]
+    fn identities_use_the_birth_time_wherever_the_filesystem_records_it() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let birth = StatxFlags::BTIME;
+        let direct = fs::statx(&file, "", AtFlags::EMPTY_PATH, birth).unwrap();
+        let recorded = StatxFlags::from_bits_retain(direct.stx_mask).contains(birth);
+        let identity = Identity::of(&stat_fd(file.as_file()).unwrap());
+        assert_eq!(identity.born.is_some(), recorded);
+    }
+
+    #[test]
     fn growing_files_and_marked_hard_links_can_still_be_deleted() {
         let root = tempfile::tempdir().unwrap();
         std_fs::write(root.path().join("a"), "data").unwrap();
@@ -495,6 +505,22 @@ mod tests {
             changed: recreated.changed,
             ..directory
         }));
+    }
+
+    #[test]
+    fn directories_only_open_beneath_their_parent_and_without_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        std::fs::create_dir_all(parent.join("real/child")).unwrap();
+        std::fs::write(parent.join("file"), "").unwrap();
+        std::os::unix::fs::symlink("real", parent.join("link")).unwrap();
+        let dirfd = std::fs::File::open(&parent).unwrap();
+        let open = |name: &str| open_dir(dirfd.as_fd(), OsStr::new(name));
+
+        open("real/child").unwrap();
+        for refused in ["..", "file", "link", "link/child"] {
+            assert!(open(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]
