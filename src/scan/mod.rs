@@ -4,8 +4,7 @@
 mod links;
 mod pool;
 
-use std::cell::{RefCell, UnsafeCell};
-
+use std::cell::RefCell;
 use std::ffi::{CStr, OsStr};
 use std::io;
 use std::mem::MaybeUninit;
@@ -15,12 +14,12 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustc_hash::FxHashSet;
-use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Statx, StatxFlags};
 use smallvec::SmallVec;
 
 use crate::filter::Filters;
-use crate::tree::{Dir, FileStats, Flag, MAX_DEPTH, Summary};
+use crate::tree::{Dir, Flag, MAX_DEPTH, Stats};
 
 use links::{SharedFiles, Sighting};
 use pool::Spawner;
@@ -98,14 +97,9 @@ impl Progress {
     }
 
     fn enter(&self, path: &Path) {
-        if !self.enabled {
-            return;
+        if self.enabled {
+            *self.current.lock().expect("progress mutex") = path.to_path_buf();
         }
-        *self.current.lock().expect("progress mutex") = path.to_path_buf();
-    }
-
-    fn enabled(&self) -> bool {
-        self.enabled
     }
 
     fn add_items(&self, count: usize) {
@@ -132,240 +126,126 @@ impl Default for Progress {
     }
 }
 
-/// Sharded set of device/inode pairs shared between workers.
+/// Device and inode numbers, which identify a file whatever its name.
+type Identity = (u64, u64);
+
+/// Sharded set of files shared between workers.
 #[derive(Debug)]
-struct InodeSet {
-    shards: Vec<Mutex<FxHashSet<(u64, u64)>>>,
-}
+struct IdentitySet([Mutex<FxHashSet<Identity>>; 64]);
 
-impl InodeSet {
-    const SHARDS: usize = 64;
-
+impl IdentitySet {
     fn new() -> Self {
-        Self {
-            shards: (0..Self::SHARDS).map(|_| Mutex::default()).collect(),
-        }
+        Self(std::array::from_fn(|_| Mutex::default()))
     }
 
-    fn with(device: u64, inode: u64) -> Self {
-        let set = Self::new();
-        set.insert(device, inode);
-        set
-    }
-
-    /// Records the inode and reports whether it was newly inserted.
-    fn insert(&self, device: u64, inode: u64) -> bool {
-        let shard = &self.shards[(device ^ inode) as usize % Self::SHARDS];
-        shard.lock().expect("inode shard").insert((device, inode))
+    /// Records the file and reports whether it was newly inserted.
+    fn insert(&self, identity: Identity) -> bool {
+        let shard = &self.0[identity.1 as usize % self.0.len()];
+        shard.lock().expect("identity shard").insert(identity)
     }
 }
 
-/// Inline storage for listing indices.
-type Entries = SmallVec<u32, 16>;
-
-/// Entry returned by `getdents64`, before `stat`.
-struct RawEntry {
-    name_start: u32,
-    name_len: u16,
-    kind: FileType,
-}
-
+/// A subdirectory name in a [`Listing`].
 #[derive(Clone, Copy)]
-struct FileMeta {
-    stats: FileStats,
-    device: u64,
-    inode: u64,
-    deduplicate: bool,
+struct Subdir {
+    name: u32,
+    /// The filesystem did not say what this entry is, so it may be a file.
+    untyped: bool,
 }
 
-enum ResolvedEntry {
-    File(FileMeta),
-    Directory,
-    ChildUnreadable,
-    Skip,
-}
-
-/// A directory's entries, with every name in a single allocation.
+/// A directory's entries. Names are offsets into a single allocation, where
+/// each ends with NUL.
 #[derive(Default)]
 struct Listing {
     names: SmallVec<u8, 64>,
-    entries: SmallVec<RawEntry, 8>,
+    /// Entries to `statx`.
+    files: SmallVec<u32, 16>,
+    subdirs: SmallVec<Subdir, 8>,
+    /// Entries on disk, including those a filter left out.
+    count: usize,
 }
 
 impl Listing {
-    /// Stores a name as Unix bytes followed by NUL.
-    fn push(&mut self, name: &[u8], kind: FileType) {
-        let start = self.names.len() as u32;
-        self.names.extend(name);
-        self.names.push(0);
-        self.entries.push(RawEntry {
-            name_start: start,
-            name_len: u16::try_from(name.len()).expect("directory entry name fits in u16"),
-            kind,
-        });
+    fn name(&self, start: u32) -> &CStr {
+        name_at(&self.names, start)
     }
 
-    fn bytes(&self, entry: &RawEntry) -> &[u8] {
-        let start = entry.name_start as usize;
-        &self.names[start..start + usize::from(entry.name_len)]
-    }
-
-    fn name(&self, entry: &RawEntry) -> &OsStr {
-        OsStr::from_bytes(self.bytes(entry))
-    }
-
-    fn c_name(&self, entry: &RawEntry) -> &CStr {
-        let start = entry.name_start as usize;
-        // SAFETY: `push` appends one NUL after the kernel-provided name.
-        unsafe {
-            CStr::from_bytes_with_nul_unchecked(
-                &self.names[start..=start + usize::from(entry.name_len)],
-            )
-        }
-    }
-
-    fn at(&self, index: u32) -> &RawEntry {
-        &self.entries[index as usize]
+    /// Puts entries in the order that decides who owns a shared inode.
+    fn sort(&mut self) {
+        let names = &self.names;
+        self.files
+            .sort_unstable_by_key(|&file| name_at(names, file));
+        self.subdirs
+            .sort_unstable_by_key(|subdir| name_at(names, subdir.name));
     }
 }
 
-/// Result returned by a completed task.
-enum Outcome {
-    /// Completed child directory.
-    Subtree(Box<Dir>),
-    /// Totals for an unstored child or chunk.
-    Totals { totals: Summary, unreadable: bool },
-    /// Files resolved by a chunk.
-    Files {
-        /// Listing indices and statistics.
-        files: Vec<(u32, FileStats)>,
-        unreadable: bool,
-    },
+fn name_at(names: &[u8], start: u32) -> &CStr {
+    CStr::from_bytes_until_nul(&names[start as usize..]).expect("names end with NUL")
 }
 
-impl Outcome {
-    /// Empty result for a skipped entry.
-    fn nothing() -> Self {
-        Self::Totals {
-            totals: Summary::default(),
-            unreadable: false,
-        }
-    }
-
-    /// Converts a finished directory to its parent's result.
-    fn subtree(dir: Dir, stored: bool) -> Self {
-        if stored {
-            Self::Subtree(Box::new(dir))
-        } else {
-            Self::Totals {
-                totals: dir.summary(),
-                unreadable: false,
-            }
-        }
-    }
+fn os_str(name: &CStr) -> &OsStr {
+    OsStr::from_bytes(name.to_bytes())
 }
 
-/// Files resolved by one task, kept or reduced to totals.
-struct Collected {
-    store: bool,
-    files: Vec<(u32, FileStats)>,
-    totals: Dir,
-    unreadable: bool,
-}
-
-impl Collected {
-    fn new(store: bool, capacity: usize) -> Self {
-        Self {
-            store,
-            files: Vec::with_capacity(if store { capacity } else { 0 }),
-            totals: Dir::default(),
-            unreadable: false,
-        }
-    }
-
-    fn file(&mut self, index: u32, stats: FileStats) {
-        if self.store {
-            self.files.push((index, stats));
-        } else {
-            self.totals.account_file(stats);
-        }
-    }
-
-    fn into_outcome(self) -> Outcome {
-        if self.store {
-            Outcome::Files {
-                files: self.files,
-                unreadable: self.unreadable,
-            }
-        } else {
-            Outcome::Totals {
-                totals: self.totals.summary(),
-                unreadable: self.unreadable,
-            }
-        }
-    }
-}
-
-/// Directory state shared by its child tasks.
-struct Node {
-    parent: Option<Arc<Node>>,
-    /// Index in the parent's result slots.
-    slot: usize,
-    /// Index in the parent's listing.
-    entry: u32,
+/// A directory being read.
+struct Open {
+    /// Parent directory and position in its subdirectories, except for the root.
+    parent: Option<(Arc<Node>, usize)>,
     depth: u32,
-    /// Whether entries are stored for display.
-    store: bool,
-    /// Open descriptor used by child tasks.
     dirfd: OwnedFd,
-    listing: Box<Listing>,
     /// Path used by progress or path filters.
     path: Option<PathBuf>,
-    /// Entries requiring `statx`.
-    candidates: Entries,
-    /// Whether entries can be counted without an intermediate list.
-    aggregate_only: bool,
-    /// On-disk entry count for the empty-directory rule.
-    child_count: usize,
-    /// Directory metadata and inline files.
-    seed: UnsafeCell<Dir>,
-    pending: AtomicUsize,
-    results: Box<[UnsafeCell<Option<Outcome>>]>,
+    listing: Listing,
 }
 
-// SAFETY: The creator writes `seed` before publishing child tasks. Each result
-// slot is written once; `pending` reaching zero synchronizes those writes.
-unsafe impl Sync for Node {}
+impl Open {
+    /// Path below the scan root, each component NUL-terminated.
+    fn location(&self) -> Vec<u8> {
+        let mut names = Vec::new();
+        let mut open = self;
+        while let Some((parent, slot)) = &open.parent {
+            open = &parent.open;
+            names.push(open.listing.name(open.listing.subdirs[*slot].name));
+        }
+        names
+            .iter()
+            .rev()
+            .flat_map(|name| name.to_bytes_with_nul())
+            .copied()
+            .collect()
+    }
+}
+
+/// Result of a finished task.
+enum Outcome {
+    /// A child directory to keep.
+    Child(Box<Dir>),
+    /// Some of the directory's own files.
+    Part(Box<Dir>),
+    /// Totals of a child whose entries are not kept.
+    Totals(Stats),
+}
+
+/// A directory waiting for its tasks: one per subdirectory, then one per chunk
+/// of files.
+struct Node {
+    open: Open,
+    /// Totals and files that need no task.
+    dir: Mutex<Dir>,
+    /// One slot per task, left empty when there is nothing to report.
+    results: Box<[Mutex<Option<Outcome>>]>,
+    pending: AtomicUsize,
+}
 
 /// Work item queued on the pool.
 enum Task {
-    /// Walk the scan root.
-    Root(Box<RootStart>),
-    /// Open and walk a known directory.
-    Dir {
-        parent: Arc<Node>,
-        entry: u32,
-        slot: u32,
-    },
-    /// Resolve an entry with unknown type.
-    Untyped {
-        parent: Arc<Node>,
-        entry: u32,
-        slot: u32,
-    },
-    /// `statx` a range of entries.
-    Chunk {
-        node: Arc<Node>,
-        start: u32,
-        end: u32,
-        slot: u32,
-    },
-}
-
-struct RootStart {
-    dirfd: OwnedFd,
-    seed: Dir,
-    path: Option<PathBuf>,
+    /// Read the scan root.
+    Root(Box<(Open, Dir)>),
+    /// Open and read a subdirectory.
+    Subdir { parent: Arc<Node>, slot: usize },
+    /// `statx` a chunk of files.
+    Chunk { node: Arc<Node>, chunk: usize },
 }
 
 /// Scan state shared by all workers.
@@ -373,11 +253,11 @@ struct Walk<'a> {
     filters: &'a Filters,
     options: Options,
     progress: &'a Progress,
-    links: InodeSet,
+    links: IdentitySet,
     /// Names of shared inodes, recorded when their owner must be settled later.
     shared: Option<SharedFiles>,
     duplicate_dirs: AtomicBool,
-    visited_dirs: InodeSet,
+    visited_dirs: IdentitySet,
     root_device: u64,
     parallel: bool,
     root: Mutex<Option<Dir>>,
@@ -410,38 +290,23 @@ fn run_once(
     let dirfd = open_dir(rustix::fs::CWD, root, true)?;
     let stat = stat_dir(&dirfd)?;
 
-    let walk = Walk {
-        filters,
-        options,
-        progress,
-        links: InodeSet::new(),
-        // One worker visits names in order, and a bare total needs no owner.
-        shared: (workers > 1 && options.depth_cap != Some(0)).then(SharedFiles::default),
-        duplicate_dirs: AtomicBool::new(false),
-        visited_dirs: InodeSet::with(device_of(&stat), stat.stx_ino),
-        root_device: device_of(&stat),
-        parallel: workers > 1,
-        root: Mutex::new(None),
-    };
-
-    let mut seed = Dir::new(root.as_os_str());
-    seed.mtime = stat.stx_mtime.tv_sec;
-    walk.charge_dir(&mut seed, &stat);
-
-    let start = Task::Root(Box::new(RootStart {
+    let walk = Walk::new(filters, options, progress, workers, &stat);
+    let open = Open {
+        parent: None,
+        depth: 0,
         dirfd,
-        seed,
         path: Some(root.to_path_buf()),
-    }));
-    pool::run(workers.max(1), start, |task, spawner| {
-        walk.execute(task, spawner)
-    });
+        listing: Listing::default(),
+    };
+    let start = Task::Root(Box::new((open, walk.new_dir(root.as_os_str(), &stat))));
+    pool::run(workers, start, |task, spawner| walk.execute(task, spawner));
 
-    let mut dir = walk.root.lock().expect("root result").take().expect(
-        "the walk always publishes a root: every task either delivers into a \
-         parent slot or, for the root, into this cell",
-    );
-    let duplicate_dirs = walk.duplicate_dirs.load(Ordering::Relaxed);
+    let mut dir = walk
+        .root
+        .into_inner()
+        .expect("root result")
+        .expect("finishing the last task publishes the root");
+    let duplicate_dirs = walk.duplicate_dirs.into_inner();
     if let Some(shared) = walk.shared
         && !duplicate_dirs
     {
@@ -450,631 +315,358 @@ fn run_once(
     Ok((dir, duplicate_dirs))
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn new(
+        filters: &'a Filters,
+        options: Options,
+        progress: &'a Progress,
+        workers: usize,
+        root: &Statx,
+    ) -> Self {
+        let visited_dirs = IdentitySet::new();
+        visited_dirs.insert(identity(root));
+        Self {
+            filters,
+            options,
+            progress,
+            links: IdentitySet::new(),
+            // One worker visits names in order, and a bare total needs no owner.
+            shared: (workers > 1 && options.depth_cap != Some(0)).then(SharedFiles::default),
+            duplicate_dirs: AtomicBool::new(false),
+            visited_dirs,
+            root_device: identity(root).0,
+            parallel: workers > 1,
+            root: Mutex::new(None),
+        }
+    }
+
     fn execute(&self, task: Task, spawner: &Spawner<'_, Task>) {
         match task {
-            Task::Root(start) => {
-                self.open_node(start.dirfd, start.seed, start.path, None, spawner);
-            }
-            Task::Dir {
-                parent,
-                entry,
-                slot,
-            } => self.enter_dir(&parent, entry, slot as usize, spawner),
-            Task::Untyped {
-                parent,
-                entry,
-                slot,
-            } => self.enter_untyped(&parent, entry, slot as usize, spawner),
-            Task::Chunk {
-                node,
-                start,
-                end,
-                slot,
-            } => {
-                let outcome = self.stat_chunk(&node, start, end);
-                self.deliver(node, slot as usize, outcome);
+            Task::Root(root) => self.read(root.0, root.1, spawner),
+            Task::Subdir { parent, slot } => self.enter(parent, slot, spawner),
+            Task::Chunk { node, chunk } => {
+                let files = node.open.listing.files.chunks(STAT_CHUNK).nth(chunk);
+                let mut part = Dir::default();
+                self.stat_files(&node.open, files.expect("a queued chunk"), &mut part);
+                let slot = node.open.listing.subdirs.len() + chunk;
+                self.deliver(node, slot, Some(Outcome::Part(Box::new(part))));
             }
         }
     }
 
-    /// Charges a directory's own blocks, as `du` does.
-    ///
-    /// File filters ask for the size of matching files, so they leave these out.
-    fn charge_dir(&self, seed: &mut Dir, stat: &Statx) {
-        if self.filters.selects_files() {
-            return;
-        }
-        match allocated_bytes(stat) {
-            Some(usage) => {
-                seed.usage = usage;
-                self.progress.add_usage(usage);
-            }
-            None => seed.mark_child_unreadable(),
-        }
-    }
-
-    fn skips_file(&self, listing: &Listing, entry: &RawEntry) -> bool {
-        self.filters.has_file_filter()
-            && self
-                .filters
-                .skip_file(&listing.name(entry).to_string_lossy())
-    }
-
-    /// Opens a known subdirectory and turns it into a node.
-    fn enter_dir(&self, parent: &Arc<Node>, index: u32, slot: usize, spawner: &Spawner<'_, Task>) {
-        let entry = parent.listing.at(index);
-        let name = parent.listing.name(entry);
-        let child_path = parent
-            .path
-            .as_deref()
-            .filter(|_| self.progress.enabled() || self.filters.needs_path())
-            .map(|path| path.join(name));
-
-        if self.filters.has_dir_filter() {
-            let filter_path = child_path.as_deref().or(parent.path.as_deref());
-            if let Some(path) = filter_path
-                && self.filters.skip_dir(name, path)
-            {
-                return self.absent(parent, slot);
-            }
-        }
-
-        let named = parent.store;
-        if parent.depth as usize + 2 > MAX_DEPTH {
-            return self.unreadable(parent, slot, name, named);
-        }
-        let child_fd = match open_dir(parent.dirfd.as_fd(), parent.listing.c_name(entry), false) {
-            Ok(fd) => fd,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return self.absent(parent, slot);
-            }
-            Err(_) => return self.unreadable(parent, slot, name, named),
-        };
-
-        let stat = match stat_dir(&child_fd) {
-            Ok(stat) => stat,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return self.absent(parent, slot),
-            Err(_) => return self.unreadable(parent, slot, name, named),
-        };
-        if self.options.one_filesystem && device_of(&stat) != self.root_device {
-            return self.absent(parent, slot);
-        }
-        if !self.visited_dirs.insert(device_of(&stat), stat.stx_ino) {
-            // Which path owns the directory must not depend on scheduling.
-            self.duplicate_dirs.store(true, Ordering::Relaxed);
-            return self.absent(parent, slot);
-        }
-
-        let mut seed = seed_dir(name, named);
-        seed.mtime = stat.stx_mtime.tv_sec;
-        self.charge_dir(&mut seed, &stat);
-        self.open_node(
-            child_fd,
-            seed,
-            child_path,
-            Some((parent.clone(), slot, index)),
-            spawner,
-        );
-    }
-
-    /// Resolves an entry whose type was unknown.
-    fn enter_untyped(
-        &self,
-        parent: &Arc<Node>,
-        index: u32,
-        slot: usize,
-        spawner: &Spawner<'_, Task>,
-    ) {
-        let entry = parent.listing.at(index);
-        match self.resolve_candidate(&parent.dirfd, &parent.listing, entry) {
-            ResolvedEntry::Directory => self.enter_dir(parent, index, slot, spawner),
-            ResolvedEntry::File(meta) => {
-                let mut collected = Collected::new(parent.store, 1);
-                let mut sightings = Vec::new();
-                collected.file(index, self.finish_file(index, meta, &mut sightings));
-                self.record_shared(&parent.listing, || parent.location(), sightings);
-                self.deliver(parent.clone(), slot, collected.into_outcome());
-            }
-            ResolvedEntry::ChildUnreadable => self.deliver(
-                parent.clone(),
-                slot,
-                Outcome::Totals {
-                    totals: Summary::default(),
-                    unreadable: true,
-                },
-            ),
-            ResolvedEntry::Skip => self.absent(parent, slot),
-        }
-    }
-
-    /// Reads a directory, publishes its work, and returns without waiting.
-    fn open_node(
-        &self,
-        dirfd: OwnedFd,
-        mut seed: Dir,
-        path: Option<PathBuf>,
-        parent: Option<(Arc<Node>, usize, u32)>,
-        spawner: &Spawner<'_, Task>,
-    ) {
-        if let Some(path) = path.as_deref() {
-            self.progress.enter(path);
-        }
-
-        let Ok(listing) = read_listing(&dirfd) else {
-            seed.flag = Flag::Unreadable;
-            seed.finish(0);
-            return self.publish(parent, seed);
-        };
-
-        let depth = parent.as_ref().map_or(0, |(node, _, _)| node.depth + 1);
-        let store = self.stores(depth);
-        let aggregate_only =
-            !store && !self.filters.has_file_filter() && self.options.depth_cap == Some(0);
-        let child_count = listing.entries.len();
-
-        let mut subdirs: Entries = SmallVec::new();
-        let mut untyped: Entries = SmallVec::new();
-        let mut candidates: Entries = SmallVec::new();
-        for (index, entry) in listing.entries.iter().enumerate() {
-            let index = index as u32;
-            match entry.kind {
-                FileType::Directory => subdirs.push(index),
-                FileType::Unknown => untyped.push(index),
-                _ if aggregate_only => {}
-                _ if self.skips_file(&listing, entry) => {}
-                _ => candidates.push(index),
-            }
-        }
-        if !self.parallel && self.options.depth_cap != Some(0) {
-            let by_name = |a: &u32, b: &u32| {
-                listing
-                    .bytes(listing.at(*a))
-                    .cmp(listing.bytes(listing.at(*b)))
-            };
-            candidates.sort_unstable_by(by_name);
-            subdirs.sort_unstable_by(by_name);
-        }
-
-        let span = inline_span(&listing, &candidates, aggregate_only);
-        let inline_count = if aggregate_only {
-            child_count - subdirs.len() - untyped.len()
-        } else {
-            span
-        };
-        let chunks = if self.parallel && inline_count >= STAT_PARALLEL_THRESHOLD {
-            span.div_ceil(STAT_CHUNK)
-        } else {
-            0
-        };
-
-        let total = subdirs.len() + untyped.len() + chunks;
-        if total == 0 {
-            let sightings = self.stat_inline(
-                &dirfd,
-                &listing,
-                &candidates,
-                aggregate_only,
-                store,
-                &mut seed,
-            );
-            self.record_shared(
-                &listing,
-                || {
-                    parent
-                        .as_ref()
-                        .map_or_else(Vec::new, |(node, _, entry)| node.child_location(*entry))
-                },
-                sightings,
-            );
-            self.progress.add_items(child_count);
-            seed.finish(child_count);
-            return self.publish(parent, seed);
-        }
-
-        let (parent, slot, entry) = match parent {
-            Some((parent, slot, entry)) => (Some(parent), slot, entry),
-            None => (None, 0, 0),
-        };
-        let node = Arc::new(Node {
-            parent,
-            slot,
-            entry,
-            depth,
-            store,
-            dirfd,
-            listing,
-            path,
-            candidates,
-            aggregate_only,
-            child_count,
-            seed: UnsafeCell::new(seed),
-            pending: AtomicUsize::new(total),
-            results: (0..total).map(|_| UnsafeCell::new(None)).collect(),
-        });
-
-        if chunks == 0 {
-            // SAFETY: no task references this node yet.
-            let dir = unsafe { &mut *node.seed.get() };
-            let sightings = self.stat_inline(
-                &node.dirfd,
-                &node.listing,
-                &node.candidates,
-                aggregate_only,
-                store,
-                dir,
-            );
-            self.record_shared(&node.listing, || node.location(), sightings);
-        }
-
-        let chunk_base = subdirs.len() + untyped.len();
-        for (slot, &entry) in subdirs.iter().enumerate().rev() {
-            spawner.push(Task::Dir {
-                parent: node.clone(),
-                entry,
-                slot: slot as u32,
-            });
-        }
-        for (offset, &entry) in untyped.iter().enumerate().rev() {
-            spawner.push(Task::Untyped {
-                parent: node.clone(),
-                entry,
-                slot: (subdirs.len() + offset) as u32,
-            });
-        }
-        for chunk in (0..chunks).rev() {
-            let start = chunk * STAT_CHUNK;
-            spawner.push(Task::Chunk {
-                node: node.clone(),
-                start: start as u32,
-                end: (start + STAT_CHUNK).min(span) as u32,
-                slot: (chunk_base + chunk) as u32,
-            });
-        }
-    }
-
-    /// Stats the entries this worker keeps directly in `dir`.
-    fn stat_inline(
-        &self,
-        dirfd: &OwnedFd,
-        listing: &Listing,
-        candidates: &[u32],
-        aggregate_only: bool,
-        store: bool,
-        dir: &mut Dir,
-    ) -> Vec<Sighting> {
-        let mut sightings = Vec::new();
-        let span = inline_span(listing, candidates, aggregate_only);
-        for_each_inline(
-            listing,
-            candidates,
-            aggregate_only,
-            0..span,
-            |index, entry| match self.resolve_candidate(dirfd, listing, entry) {
-                ResolvedEntry::File(meta) => {
-                    let stats = self.finish_file(index, meta, &mut sightings);
-                    if store {
-                        dir.push_file(listing.name(entry), stats);
-                    } else {
-                        dir.account_file(stats);
-                    }
-                }
-                ResolvedEntry::ChildUnreadable => dir.mark_child_unreadable(),
-                ResolvedEntry::Directory | ResolvedEntry::Skip => {}
-            },
-        );
-        sightings
-    }
-
-    /// Stats one entry chunk.
-    fn stat_chunk(&self, node: &Node, start: u32, end: u32) -> Outcome {
-        let mut collected = Collected::new(node.store, (end - start) as usize);
-        let mut sightings = Vec::new();
-        for_each_inline(
-            &node.listing,
-            &node.candidates,
-            node.aggregate_only,
-            start as usize..end as usize,
-            |index, entry| match self.resolve_candidate(&node.dirfd, &node.listing, entry) {
-                ResolvedEntry::File(meta) => {
-                    collected.file(index, self.finish_file(index, meta, &mut sightings));
-                }
-                ResolvedEntry::ChildUnreadable => collected.unreadable = true,
-                ResolvedEntry::Directory | ResolvedEntry::Skip => {}
-            },
-        );
-        self.record_shared(&node.listing, || node.location(), sightings);
-        collected.into_outcome()
-    }
-
-    /// Queues names of shared inodes found in the directory at `location`.
-    fn record_shared(
-        &self,
-        listing: &Listing,
-        location: impl FnOnce() -> Vec<u8>,
-        sightings: Vec<Sighting>,
-    ) {
-        if let Some(shared) = &self.shared
-            && !sightings.is_empty()
-        {
-            shared.record(location(), sightings, |index| {
-                listing.bytes(listing.at(index))
-            });
-        }
-    }
-
-    /// Reports an empty result slot.
-    fn absent(&self, parent: &Arc<Node>, slot: usize) {
-        self.deliver(parent.clone(), slot, Outcome::nothing());
-    }
-
-    /// Reports an unreadable subdirectory.
-    fn unreadable(&self, parent: &Arc<Node>, slot: usize, name: &OsStr, named: bool) {
-        let mut stub = seed_dir(name, named);
-        stub.flag = Flag::Unreadable;
-        stub.finish(0);
-        self.deliver(parent.clone(), slot, Outcome::subtree(stub, parent.store));
-    }
-
-    /// Publishes a finished directory to its parent, or as the scan result.
-    fn publish(&self, parent: Option<(Arc<Node>, usize, u32)>, dir: Dir) {
-        match parent {
-            Some((parent, slot, _)) => {
-                let outcome = Outcome::subtree(dir, parent.store);
-                self.deliver(parent, slot, outcome);
-            }
-            None => self.set_root(dir),
-        }
-    }
-
-    fn set_root(&self, dir: Dir) {
-        *self.root.lock().expect("root result") = Some(dir);
-    }
-
-    /// Fills a result slot, then folds every directory it completes up the tree.
-    fn deliver(&self, mut node: Arc<Node>, mut slot: usize, mut outcome: Outcome) {
-        loop {
-            // SAFETY: this task owns `slot`; readers wait for `pending` to reach 0.
-            unsafe { *node.results[slot].get() = Some(outcome) };
-            if node.pending.fetch_sub(1, Ordering::AcqRel) != 1 {
-                return;
-            }
-
-            let dir = self.complete(&node);
-            let Some(parent) = node.parent.clone() else {
-                return self.set_root(dir);
-            };
-            slot = node.slot;
-            outcome = Outcome::subtree(dir, parent.store);
-            node = parent;
-        }
-    }
-
-    /// Merges a node's child results once all of them have arrived.
-    fn complete(&self, node: &Node) -> Dir {
-        // SAFETY: `pending` is zero, so child writes are complete.
-        let mut dir = unsafe { std::mem::take(&mut *node.seed.get()) };
-        let mut unreadable = false;
-        for cell in &node.results {
-            // SAFETY: as above; no other task touches the slots any more.
-            match unsafe { (*cell.get()).take() } {
-                None => {}
-                Some(Outcome::Subtree(child)) => dir.push_dir(*child),
-                Some(Outcome::Totals {
-                    totals,
-                    unreadable: bad,
-                }) => {
-                    unreadable |= bad;
-                    dir.account(&totals);
-                }
-                Some(Outcome::Files {
-                    files,
-                    unreadable: bad,
-                }) => {
-                    unreadable |= bad;
-                    for (index, stats) in files {
-                        dir.push_file(node.listing.name(node.listing.at(index)), stats);
-                    }
-                }
-            }
-        }
-        if unreadable {
-            dir.mark_child_unreadable();
-        }
-        self.progress.add_items(node.child_count);
-        dir.finish(node.child_count);
-        dir
-    }
-
+    /// Whether the entries of a directory at `depth` are kept for display.
     fn stores(&self, depth: u32) -> bool {
         self.options.depth_cap.is_none_or(|cap| depth < cap)
     }
 
-    fn resolve_candidate(
-        &self,
-        dirfd: &OwnedFd,
-        listing: &Listing,
-        entry: &RawEntry,
-    ) -> ResolvedEntry {
-        let stat_at = |flags: AtFlags| {
-            rustix::fs::statx(
-                dirfd,
-                listing.c_name(entry),
-                flags | AtFlags::STATX_DONT_SYNC,
-                STATX_MASK,
-            )
-            .map_err(|err| match err {
-                rustix::io::Errno::NOENT => ResolvedEntry::Skip,
-                _ => ResolvedEntry::ChildUnreadable,
-            })
-        };
-
-        let lstat = match stat_at(AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(resolved) => return resolved,
-        };
-        let stat = if self.options.follow_symlinks && file_type(&lstat) == FileType::Symlink {
-            match stat_at(AtFlags::empty()) {
-                // Directory symlinks are measured as links, never followed.
-                Ok(target) if file_type(&target) == FileType::Directory => lstat,
-                Ok(target) => target,
-                // A dangling link still exists and occupies its own space.
-                Err(ResolvedEntry::Skip) => lstat,
-                Err(resolved) => return resolved,
+    /// Starts a directory with its own measurements.
+    fn new_dir(&self, name: &OsStr, stat: &Statx) -> Dir {
+        let mut dir = Dir::new(name);
+        dir.stats.mtime = stat.stx_mtime.tv_sec;
+        // Its blocks count, as in `du`, except when a filter asks for the size
+        // of matching files.
+        if !self.filters.selects_files() {
+            match allocated_bytes(stat) {
+                Some(usage) => {
+                    dir.stats.usage = usage;
+                    self.progress.add_usage(usage);
+                }
+                None => dir.stats.mark_child_unreadable(),
             }
-        } else {
-            lstat
-        };
-
-        if file_type(&stat) == FileType::Directory {
-            return ResolvedEntry::Directory;
         }
-        if entry.kind == FileType::Unknown && self.skips_file(listing, entry) {
-            return ResolvedEntry::Skip;
-        }
-        if self.options.one_filesystem && device_of(&stat) != self.root_device {
-            return ResolvedEntry::Skip;
-        }
-        if !self
-            .filters
-            .accepts_mtime(stat.stx_mtime.tv_sec, i64::from(stat.stx_mtime.tv_nsec))
-        {
-            return ResolvedEntry::Skip;
-        }
-
-        let (size, usage) = match file_sizes(dirfd, listing.c_name(entry), &stat) {
-            Ok(sizes) => sizes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return ResolvedEntry::Skip,
-            Err(_) => return ResolvedEntry::ChildUnreadable,
-        };
-        let mut stats = FileStats::plain(size, usage, stat.stx_mtime.tv_sec);
-        if file_type(&stat) != FileType::RegularFile {
-            stats = stats.with_flag(Flag::NotRegular);
-        }
-
-        let deduplicate = self.options.follow_symlinks || stat.stx_nlink > 1;
-        ResolvedEntry::File(FileMeta {
-            stats,
-            device: if deduplicate { device_of(&stat) } else { 0 },
-            inode: if deduplicate { stat.stx_ino } else { 0 },
-            deduplicate,
-        })
+        dir
     }
 
-    /// Charges each shared inode once and records progress.
-    fn finish_file(
+    /// Visits a subdirectory and reports to its parent.
+    fn enter(&self, parent: Arc<Node>, slot: usize, spawner: &Spawner<'_, Task>) {
+        let open = &parent.open;
+        let subdir = open.listing.subdirs[slot];
+        let name = open.listing.name(subdir.name);
+        if subdir.untyped && !is_dir(&open.dirfd, name) {
+            let mut part = Dir::default();
+            if !self.filters.skip_file(os_str(name)) {
+                self.stat_files(open, &[subdir.name], &mut part);
+            }
+            return self.deliver(parent, slot, Some(Outcome::Part(Box::new(part))));
+        }
+
+        // Names are only needed where they will be shown.
+        let name = if self.stores(open.depth) {
+            os_str(name)
+        } else {
+            OsStr::new("")
+        };
+        match unless_missing(self.open_subdir(&parent, slot, name)) {
+            Ok(Some((open, dir))) => self.read(open, dir, spawner),
+            Ok(None) => self.deliver(parent, slot, None),
+            Err(_) => {
+                let outcome = self.child(&parent, unreadable(Dir::new(name)));
+                self.deliver(parent, slot, Some(outcome));
+            }
+        }
+    }
+
+    /// Opens a subdirectory, unless the scan leaves it out.
+    fn open_subdir(
         &self,
-        index: u32,
-        mut meta: FileMeta,
-        sightings: &mut Vec<Sighting>,
-    ) -> FileStats {
-        if meta.deduplicate {
-            let owned = meta.stats;
-            if !self.links.insert(meta.device, meta.inode) {
-                meta.stats = owned.with_flag(Flag::HardLink);
-                meta.stats.counted = false;
+        parent: &Arc<Node>,
+        slot: usize,
+        shown_name: &OsStr,
+    ) -> io::Result<Option<(Open, Dir)>> {
+        let open = &parent.open;
+        let name = open.listing.name(open.listing.subdirs[slot].name);
+        let path = open
+            .path
+            .as_deref()
+            .filter(|_| self.progress.enabled || self.filters.needs_path())
+            .map(|path| path.join(os_str(name)));
+        if self
+            .filters
+            .skip_dir(os_str(name), path.as_deref().unwrap_or(Path::new("")))
+        {
+            return Ok(None);
+        }
+
+        let depth = open.depth + 1;
+        if depth as usize >= MAX_DEPTH {
+            return Err(rustix::io::Errno::LOOP.into());
+        }
+        let dirfd = open_dir(&open.dirfd, name, false)?;
+        let stat = stat_dir(&dirfd)?;
+        if self.crosses(&stat) {
+            return Ok(None);
+        }
+        if !self.visited_dirs.insert(identity(&stat)) {
+            // Which path owns the directory must not depend on scheduling.
+            self.duplicate_dirs.store(true, Ordering::Relaxed);
+            return Ok(None);
+        }
+
+        let open = Open {
+            parent: Some((parent.clone(), slot)),
+            depth,
+            dirfd,
+            path,
+            listing: Listing::default(),
+        };
+        Ok(Some((open, self.new_dir(shown_name, &stat))))
+    }
+
+    /// Reads a directory, queues its work, and returns without waiting.
+    fn read(&self, mut open: Open, mut dir: Dir, spawner: &Spawner<'_, Task>) {
+        if let Some(path) = &open.path {
+            self.progress.enter(path);
+        }
+        let Ok(listing) = read_listing(&open.dirfd, self.filters) else {
+            return self.publish(open.parent, unreadable(dir));
+        };
+        open.listing = listing;
+        // The order is fixed later for several workers, and unseen in a total.
+        if !self.parallel && self.options.depth_cap != Some(0) {
+            open.listing.sort();
+        }
+        self.progress.add_items(open.listing.count);
+
+        let files = &open.listing.files;
+        let chunks = if self.parallel && files.len() >= STAT_PARALLEL_THRESHOLD {
+            files.len().div_ceil(STAT_CHUNK)
+        } else {
+            self.stat_files(&open, files, &mut dir);
+            0
+        };
+
+        let subdirs = open.listing.subdirs.len();
+        let tasks = subdirs + chunks;
+        if tasks == 0 {
+            dir.finish(open.listing.count);
+            return self.publish(open.parent, dir);
+        }
+        let node = Arc::new(Node {
+            open,
+            dir: Mutex::new(dir),
+            results: (0..tasks).map(|_| Mutex::new(None)).collect(),
+            pending: AtomicUsize::new(tasks),
+        });
+        // A worker takes its latest task first.
+        for slot in (0..subdirs).rev() {
+            spawner.push(Task::Subdir {
+                parent: node.clone(),
+                slot,
+            });
+        }
+        for chunk in (0..chunks).rev() {
+            spawner.push(Task::Chunk {
+                node: node.clone(),
+                chunk,
+            });
+        }
+    }
+
+    /// Measures some of a directory's files into `dir`.
+    fn stat_files(&self, open: &Open, files: &[u32], dir: &mut Dir) {
+        let store = self.stores(open.depth);
+        let mut sightings = Vec::new();
+        for &file in files {
+            let name = open.listing.name(file);
+            let (mut stats, shared) = match unless_missing(self.stat_file(&open.dirfd, name)) {
+                Ok(Some(measured)) => measured,
+                Ok(None) => continue,
+                Err(_) => {
+                    dir.stats.mark_child_unreadable();
+                    continue;
+                }
+            };
+            if let Some(identity) = shared {
+                let charged = self.links.insert(identity);
+                if self.shared.is_some() {
+                    sightings.push(Sighting {
+                        identity,
+                        name: name.to_bytes().into(),
+                        charged,
+                        owned: stats,
+                    });
+                }
+                if !charged {
+                    stats.flag = Flag::HardLink;
+                }
             }
-            if self.shared.is_some() {
-                sightings.push(Sighting {
-                    device: meta.device,
-                    inode: meta.inode,
-                    entry: index,
-                    charged: meta.stats.counted,
-                    owned,
-                });
+            if stats.flag != Flag::HardLink {
+                self.progress.add_usage(stats.usage);
+            }
+            if store {
+                dir.push_file(os_str(name), stats);
+            } else {
+                dir.stats.add(&stats);
             }
         }
-        if meta.stats.counted {
-            self.progress.add_usage(meta.stats.usage);
+        if let Some(shared) = &self.shared
+            && !sightings.is_empty()
+        {
+            shared.record(open.location(), sightings);
         }
-        meta.stats
+    }
+
+    /// Measures a file, unless the scan leaves it out. Also returns its identity
+    /// when it may have several names.
+    fn stat_file(
+        &self,
+        dirfd: &OwnedFd,
+        name: &CStr,
+    ) -> io::Result<Option<(Stats, Option<Identity>)>> {
+        let mut stat = stat_at(dirfd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if self.options.follow_symlinks && file_type(&stat) == FileType::Symlink {
+            let target = unless_missing(stat_at(dirfd, name, AtFlags::empty()).map(Some))?;
+            // Dangling links and links to directories are measured as links.
+            if let Some(target) = target
+                && file_type(&target) != FileType::Directory
+            {
+                stat = target;
+            }
+        }
+        let modified = (stat.stx_mtime.tv_sec, i64::from(stat.stx_mtime.tv_nsec));
+        if file_type(&stat) == FileType::Directory
+            || self.crosses(&stat)
+            || !self.filters.accepts_mtime(modified.0, modified.1)
+        {
+            return Ok(None);
+        }
+
+        let (size, usage) = file_sizes(dirfd, name, &stat)?;
+        let mut stats = Stats::file(size, usage, modified.0);
+        if file_type(&stat) != FileType::RegularFile {
+            stats.flag = Flag::NotRegular;
+        }
+        let shared = self.options.follow_symlinks || stat.stx_nlink > 1;
+        Ok(Some((stats, shared.then(|| identity(&stat)))))
+    }
+
+    /// Whether a file is on a filesystem that the scan must not enter.
+    fn crosses(&self, stat: &Statx) -> bool {
+        self.options.one_filesystem && identity(stat).0 != self.root_device
+    }
+
+    /// Reduces a finished directory to what its parent keeps.
+    fn child(&self, parent: &Node, dir: Dir) -> Outcome {
+        if self.stores(parent.open.depth) {
+            Outcome::Child(Box::new(dir))
+        } else {
+            Outcome::Totals(dir.stats)
+        }
+    }
+
+    /// Hands a finished directory to its parent, or ends the scan.
+    fn publish(&self, parent: Option<(Arc<Node>, usize)>, dir: Dir) {
+        match parent {
+            Some((parent, slot)) => {
+                let outcome = self.child(&parent, dir);
+                self.deliver(parent, slot, Some(outcome));
+            }
+            None => *self.root.lock().expect("root result") = Some(dir),
+        }
+    }
+
+    /// Fills a result slot, then finishes every directory it completes up the
+    /// tree. A loop keeps deep trees from exhausting the stack.
+    fn deliver(&self, mut node: Arc<Node>, mut slot: usize, mut outcome: Option<Outcome>) {
+        loop {
+            *node.results[slot].lock().expect("result slot") = outcome;
+            if node.pending.fetch_sub(1, Ordering::AcqRel) != 1 {
+                return;
+            }
+            let dir = node.finish();
+            let Some((parent, parent_slot)) = node.open.parent.clone() else {
+                return self.publish(None, dir);
+            };
+            outcome = Some(self.child(&parent, dir));
+            (node, slot) = (parent, parent_slot);
+        }
     }
 }
 
 impl Node {
-    /// Path of this directory below the scan root, each component NUL-terminated.
-    fn location(&self) -> Vec<u8> {
-        match &self.parent {
-            Some(parent) => parent.child_location(self.entry),
-            None => Vec::new(),
-        }
-    }
-
-    /// Location of the subdirectory listed at `entry`.
-    fn child_location(&self, entry: u32) -> Vec<u8> {
-        let mut names = vec![self.listing.bytes(self.listing.at(entry))];
-        let mut node = self;
-        while let Some(parent) = &node.parent {
-            names.push(parent.listing.bytes(parent.listing.at(node.entry)));
-            node = parent;
-        }
-        let mut location = Vec::with_capacity(names.iter().map(|name| name.len() + 1).sum());
-        for name in names.into_iter().rev() {
-            location.extend_from_slice(name);
-            location.push(0);
-        }
-        location
-    }
-}
-
-impl RawEntry {
-    /// Whether the entry is statted by its directory rather than its own task.
-    fn is_typed_file(&self) -> bool {
-        !matches!(self.kind, FileType::Directory | FileType::Unknown)
-    }
-}
-
-/// Number of positions a node's inline work ranges over.
-fn inline_span(listing: &Listing, candidates: &[u32], aggregate_only: bool) -> usize {
-    if aggregate_only {
-        listing.entries.len()
-    } else {
-        candidates.len()
-    }
-}
-
-/// Visits the inline entries within `range` of a node's inline span.
-///
-/// Aggregate-only nodes range over the whole listing, skipping directories and
-/// untyped entries; other nodes range over their filtered candidates.
-fn for_each_inline(
-    listing: &Listing,
-    candidates: &[u32],
-    aggregate_only: bool,
-    range: std::ops::Range<usize>,
-    mut visit: impl FnMut(u32, &RawEntry),
-) {
-    if aggregate_only {
-        let start = range.start;
-        for (offset, entry) in listing.entries[range].iter().enumerate() {
-            if entry.is_typed_file() {
-                visit((start + offset) as u32, entry);
+    /// Merges the results once all of them have arrived.
+    fn finish(&self) -> Dir {
+        let mut dir = std::mem::take(&mut *self.dir.lock().expect("directory"));
+        for slot in &self.results {
+            match slot.lock().expect("result slot").take() {
+                Some(Outcome::Child(child)) => dir.push_dir(*child),
+                Some(Outcome::Part(part)) => dir.append(*part),
+                Some(Outcome::Totals(totals)) => dir.stats.add(&totals),
+                None => {}
             }
         }
-    } else {
-        for &index in &candidates[range] {
-            visit(index, listing.at(index));
-        }
+        dir.finish(self.open.listing.count);
+        dir
     }
 }
 
-/// A directory result: named when it is stored, otherwise a bare aggregate.
-fn seed_dir(name: &OsStr, named: bool) -> Dir {
-    if named {
-        Dir::new(name)
-    } else {
-        Dir::aggregate()
+/// Entries can disappear during a scan, which is not an error.
+fn unless_missing<T>(result: io::Result<Option<T>>) -> io::Result<Option<T>> {
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result,
     }
+}
+
+fn unreadable(mut dir: Dir) -> Dir {
+    dir.stats.flag = Flag::Unreadable;
+    dir.finish(0);
+    dir
 }
 
 fn stat_dir(dirfd: &OwnedFd) -> io::Result<Statx> {
-    rustix::fs::statx(
-        dirfd,
-        "",
-        AtFlags::EMPTY_PATH | AtFlags::STATX_DONT_SYNC,
-        DIR_STATX_MASK,
-    )
-    .map_err(Into::into)
+    let flags = AtFlags::EMPTY_PATH | AtFlags::STATX_DONT_SYNC;
+    Ok(rustix::fs::statx(dirfd, "", flags, DIR_STATX_MASK)?)
+}
+
+fn stat_at(dirfd: &OwnedFd, name: &CStr, flags: AtFlags) -> io::Result<Statx> {
+    let flags = flags | AtFlags::STATX_DONT_SYNC;
+    Ok(rustix::fs::statx(dirfd, name, flags, STATX_MASK)?)
+}
+
+fn is_dir(dirfd: &OwnedFd, name: &CStr) -> bool {
+    stat_at(dirfd, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|stat| file_type(&stat) == FileType::Directory)
 }
 
 /// Allocated size, unless the filesystem reports an impossible block count.
@@ -1116,7 +708,7 @@ fn file_sizes(dirfd: &OwnedFd, name: &CStr, stat: &Statx) -> io::Result<(i64, i6
 }
 
 fn open_dir(
-    at: BorrowedFd<'_>,
+    at: impl AsFd,
     path: impl rustix::path::Arg,
     follow_symlinks: bool,
 ) -> io::Result<OwnedFd> {
@@ -1124,29 +716,41 @@ fn open_dir(
     if !follow_symlinks {
         flags |= OFlags::NOFOLLOW;
     }
-    rustix::fs::openat(at, path, flags, Mode::empty()).map_err(Into::into)
+    Ok(rustix::fs::openat(at, path, flags, Mode::empty())?)
 }
 
-/// Reads a directory into one compact listing.
-fn read_listing(dirfd: &OwnedFd) -> io::Result<Box<Listing>> {
-    DENTS.with(|cell| {
-        let mut buffer = cell.borrow_mut();
-        let mut raw = RawDir::new(dirfd, &mut buffer);
-        let mut listing = Box::<Listing>::default();
-
+/// Lists a directory, leaving out files whose names are filtered.
+fn read_listing(dirfd: &OwnedFd, filters: &Filters) -> io::Result<Listing> {
+    DENTS.with_borrow_mut(|buffer| {
+        let mut raw = RawDir::new(dirfd, buffer);
+        let mut listing = Listing::default();
         while let Some(entry) = raw.next() {
             let entry = entry?;
-            let name = entry.file_name().to_bytes();
-            if name != b"." && name != b".." {
-                listing.push(name, entry.file_type());
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
             }
+            listing.count += 1;
+            let start = listing.names.len() as u32;
+            match entry.file_type() {
+                kind @ (FileType::Directory | FileType::Unknown) => listing.subdirs.push(Subdir {
+                    name: start,
+                    untyped: kind == FileType::Unknown,
+                }),
+                _ if filters.skip_file(os_str(name)) => continue,
+                _ => listing.files.push(start),
+            }
+            listing
+                .names
+                .extend_from_slice_copy(name.to_bytes_with_nul());
         }
         Ok(listing)
     })
 }
 
-fn device_of(stat: &Statx) -> u64 {
-    (u64::from(stat.stx_dev_major) << 32) | u64::from(stat.stx_dev_minor)
+fn identity(stat: &Statx) -> Identity {
+    let device = rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor);
+    (device, stat.stx_ino)
 }
 
 #[cfg(test)]
@@ -1204,66 +808,56 @@ mod tests {
     }
 
     #[test]
-    fn inline_ranges_preserve_indices_and_skip_separate_tasks() {
-        let mut listing = Listing::default();
-        listing.push(b"file0", FileType::RegularFile);
-        listing.push(b"directory", FileType::Directory);
-        listing.push(b"unknown", FileType::Unknown);
-        listing.push(b"file3", FileType::RegularFile);
-        listing.push(b"link", FileType::Symlink);
-        let candidates = [4, 0, 3];
-
-        for (aggregate, expected) in [(false, vec![0, 3]), (true, vec![3, 4])] {
-            let mut indices = Vec::new();
-            let span = inline_span(&listing, &candidates, aggregate);
-            for_each_inline(&listing, &candidates, aggregate, 1..span, |index, entry| {
-                assert!(std::ptr::eq(entry, listing.at(index)));
-                indices.push(index);
-            });
-            assert_eq!(indices, expected);
-        }
+    fn only_missing_entries_are_ignored() {
+        let missing = unless_missing::<()>(Err(io::ErrorKind::NotFound.into()));
+        assert!(missing.unwrap().is_none());
+        assert!(unless_missing::<()>(Err(io::ErrorKind::PermissionDenied.into())).is_err());
+        assert_eq!(unless_missing(Ok(Some(1))).unwrap(), Some(1));
     }
 
     #[test]
-    fn collected_files_have_identical_totals_in_both_storage_modes() {
-        let mut stored = Collected::new(true, 2);
-        let mut aggregate = Collected::new(false, 2);
-        let plain = FileStats::plain(1024, 4096, 10);
-        let duplicate = FileStats {
-            counted: false,
-            ..plain.with_flag(Flag::HardLink)
-        };
-        for (index, stats) in [(3, plain), (4, duplicate)] {
-            stored.file(index, stats);
-            aggregate.file(index, stats);
-        }
-        stored.unreadable = true;
-        aggregate.unreadable = true;
+    fn unreadable_directories_keep_their_name_and_flag() {
+        let dir = unreadable(Dir::new("locked"));
+        assert_eq!(&*dir.name, "locked");
+        assert_eq!(dir.stats.flag, Flag::Unreadable);
+        assert_eq!(dir.stats.items, 1);
+    }
 
-        let Outcome::Files { files, unreadable } = stored.into_outcome() else {
-            panic!("stored entries must stay files");
+    #[test]
+    fn files_are_measured_unless_they_are_out_of_scope() {
+        let root = fixture();
+        let dirfd = open_dir(rustix::fs::CWD, root.path(), false).unwrap();
+        let stat = stat_dir(&dirfd).unwrap();
+        let (filters, progress) = (Filters::default(), Progress::default());
+        let options = Options {
+            one_filesystem: true,
+            ..Options::default()
         };
-        assert!(unreadable);
-        assert_eq!(
-            files.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
-            [3, 4]
-        );
-        let mut expected = Dir::default();
-        for (_, stats) in files {
-            expected.account_file(stats);
+        let mut walk = Walk::new(&filters, options, &progress, 1, &stat);
+        assert!(walk.stat_file(&dirfd, c"big").unwrap().is_some());
+        assert!(walk.stat_file(&dirfd, c"nested").unwrap().is_none());
+        assert!(walk.stat_file(&dirfd, c"missing").is_err());
+
+        walk.root_device += 1;
+        assert!(walk.stat_file(&dirfd, c"big").unwrap().is_none());
+    }
+
+    #[test]
+    fn files_outside_the_time_window_are_left_out() {
+        let root = TempDir::new().unwrap();
+        for (name, seconds) in [("old", 1_000), ("new", 2_000)] {
+            let file = fs::File::create(root.path().join(name)).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            file.set_modified(time).unwrap();
         }
-        let Outcome::Totals { totals, unreadable } = aggregate.into_outcome() else {
-            panic!("unstored entries must be reduced to totals");
-        };
-        assert!(unreadable);
-        assert_eq!(
-            (totals.size, totals.usage, totals.items, totals.mtime),
-            (1024, 4096, 2, 10)
-        );
-        assert_eq!(totals.size, expected.size);
-        assert_eq!(totals.usage, expected.usage);
-        assert_eq!(totals.items, expected.items);
-        assert_eq!(totals.mtime, expected.mtime);
+        let mut filters = Filters::default();
+        filters.time(crate::filter::TimeWindow {
+            from: Some(1_500_000_000_000),
+            to: None,
+        });
+        let dir = scan(root.path(), &filters, Options::default());
+        let names: Vec<_> = dir.entries().map(|entry| entry.name).collect();
+        assert_eq!(names, ["new"]);
     }
 
     /// ```text
@@ -1319,8 +913,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(progress.items(), dir.items - 1);
-        assert_eq!(progress.usage(), dir.usage);
+        assert_eq!(progress.items(), dir.stats.items - 1);
+        assert_eq!(progress.usage(), dir.stats.usage);
     }
 
     /// Space allocated to a directory itself.
@@ -1329,13 +923,13 @@ mod tests {
     }
 
     /// Every entry with its accounting, in a comparable order.
-    fn flatten(dir: &Dir, path: &Path, out: &mut Vec<(PathBuf, i64, i64, i64, Flag)>) {
+    fn flatten(dir: &Dir, path: &Path, out: &mut Vec<(PathBuf, Stats)>) {
         for entry in dir.entries() {
             let path = path.join(entry.fs_name);
             if let Some(child) = entry.dir {
                 flatten(child, &path, out);
             }
-            out.push((path, entry.size, entry.usage, entry.items, entry.flag));
+            out.push((path, entry.stats));
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
     }
@@ -1351,14 +945,14 @@ mod tests {
         let root = fixture();
         let dir = scan(root.path(), &Filters::default(), Options::default());
 
-        assert_eq!(dir.items, 11, "every item is counted exactly once");
+        assert_eq!(dir.stats.items, 11, "every item is counted exactly once");
 
         let counted: i64 = 4096 + 1024 + 2048 + 8192;
         assert!(
-            dir.size >= counted && dir.size < counted + 4096,
+            dir.stats.size >= counted && dir.stats.size < counted + 4096,
             "apparent size {} should be the counted bytes plus small change, \
              not {} (which would mean the hard link was double-counted)",
-            dir.size,
+            dir.stats.size,
             counted + 1024
         );
     }
@@ -1372,32 +966,35 @@ mod tests {
         let dir = scan(root.path(), &Filters::default(), Options::default());
         let a = child(&dir, "a");
         let b = child(&dir, "b");
-        let (first, second) = if a.flag == Flag::HardLink {
+        let (first, second) = if a.stats.flag == Flag::HardLink {
             (b, a)
         } else {
             (a, b)
         };
 
-        assert_eq!(first.size, 4096, "the first sighting carries the size");
-        assert_eq!(second.size, 4096, "and so does the second");
-        assert_eq!(first.flag, Flag::Ok);
         assert_eq!(
-            second.flag,
+            first.stats.size, 4096,
+            "the first sighting carries the size"
+        );
+        assert_eq!(second.stats.size, 4096, "and so does the second");
+        assert_eq!(first.stats.flag, Flag::Ok);
+        assert_eq!(
+            second.stats.flag,
             Flag::HardLink,
             "the repeat is marked as already counted"
         );
 
-        assert_eq!(dir.size, 4096, "counted once, not twice");
-        assert_eq!(dir.usage, first.usage + own_blocks(root.path()));
-        assert_eq!(dir.items, 3, "both names are still items");
+        assert_eq!(dir.stats.size, 4096, "counted once, not twice");
+        assert_eq!(dir.stats.usage, first.stats.usage + own_blocks(root.path()));
+        assert_eq!(dir.stats.items, 3, "both names are still items");
     }
 
     #[test]
     fn hard_link_identity_includes_the_device() {
-        let links = InodeSet::new();
-        assert!(links.insert(1, 42));
-        assert!(links.insert(2, 42));
-        assert!(!links.insert(1, 42));
+        let links = IdentitySet::new();
+        assert!(links.insert((1, 42)));
+        assert!(links.insert((2, 42)));
+        assert!(!links.insert((1, 42)));
     }
 
     #[test]
@@ -1415,8 +1012,8 @@ mod tests {
             .collect();
         assert!(raw_names.contains(&first.as_bytes().to_vec()));
         assert!(raw_names.contains(&second.as_bytes().to_vec()));
-        assert_eq!(dir.items, 3);
-        assert_eq!(dir.size, 3072);
+        assert_eq!(dir.stats.items, 3);
+        assert_eq!(dir.stats.size, 3072);
     }
 
     #[test]
@@ -1436,9 +1033,9 @@ mod tests {
             true,
         );
 
-        assert_eq!(full.items, capped.items);
-        assert_eq!(full.size, capped.size);
-        assert_eq!(full.usage, capped.usage);
+        assert_eq!(full.stats.items, capped.stats.items);
+        assert_eq!(full.stats.size, capped.stats.size);
+        assert_eq!(full.stats.usage, capped.stats.usage);
         assert_eq!(full.entries().count(), STAT_PARALLEL_THRESHOLD + 1);
         assert_eq!(capped.entries().count(), 0);
     }
@@ -1466,23 +1063,23 @@ mod tests {
                 let parallel = run(root.path(), filters, options, &progress, 4).unwrap();
                 assert_eq!(
                     (
-                        parallel.size,
-                        parallel.usage,
-                        parallel.items,
-                        parallel.mtime,
-                        parallel.flag
+                        parallel.stats.size,
+                        parallel.stats.usage,
+                        parallel.stats.items,
+                        parallel.stats.mtime,
+                        parallel.stats.flag
                     ),
                     (
-                        sequential.size,
-                        sequential.usage,
-                        sequential.items,
-                        sequential.mtime,
-                        sequential.flag
+                        sequential.stats.size,
+                        sequential.stats.usage,
+                        sequential.stats.items,
+                        sequential.stats.mtime,
+                        sequential.stats.flag
                     )
                 );
                 assert_eq!(parallel.entries().count(), sequential.entries().count());
                 assert_eq!(progress.items(), STAT_CHUNK as i64 * 2 + 4);
-                assert_eq!(progress.usage(), parallel.usage);
+                assert_eq!(progress.usage(), parallel.stats.usage);
             }
         }
     }
@@ -1493,9 +1090,34 @@ mod tests {
         let dir = scan(root.path(), &Filters::default(), Options::default());
 
         let link = child(&dir, "dangling");
-        assert_eq!(link.flag, Flag::NotRegular);
+        assert_eq!(link.stats.flag, Flag::NotRegular);
         assert!(!link.is_dir());
-        assert!(link.size < 100, "the link itself, not its (missing) target");
+        assert!(
+            link.stats.size < 100,
+            "the link itself, not its (missing) target"
+        );
+
+        unix_fs::symlink("big", root.path().join("link")).unwrap();
+        for (follow_symlinks, flag) in [(false, Flag::NotRegular), (true, Flag::HardLink)] {
+            let options = Options {
+                follow_symlinks,
+                ..Options::default()
+            };
+            let dir = scan(root.path(), &Filters::default(), options);
+            assert_eq!(child(&dir, "link").stats.flag, flag);
+        }
+    }
+
+    #[test]
+    fn a_symlink_loop_makes_a_followed_scan_incomplete() {
+        let root = TempDir::new().unwrap();
+        unix_fs::symlink("loop", root.path().join("loop")).unwrap();
+        let options = Options {
+            follow_symlinks: true,
+            ..Options::default()
+        };
+        let dir = scan(root.path(), &Filters::default(), options);
+        assert_eq!(dir.stats.flag, Flag::ChildUnreadable);
     }
 
     #[test]
@@ -1516,8 +1138,11 @@ mod tests {
         );
         let linked = child(&dir, "linked");
         assert!(!linked.is_dir(), "directory symlinks remain links");
-        assert_eq!(linked.flag, Flag::NotRegular);
-        assert_eq!(dir.items, 2, "root and the un-followed directory link");
+        assert_eq!(linked.stats.flag, Flag::NotRegular);
+        assert_eq!(
+            dir.stats.items, 2,
+            "root and the un-followed directory link"
+        );
     }
 
     #[test]
@@ -1536,11 +1161,14 @@ mod tests {
             },
         );
 
-        assert_eq!(dir.size, 4096, "the target inode is charged only once");
-        assert_eq!(dir.items, 4, "all three names remain visible");
+        assert_eq!(
+            dir.stats.size, 4096,
+            "the target inode is charged only once"
+        );
+        assert_eq!(dir.stats.items, 4, "all three names remain visible");
         assert_eq!(
             dir.entries()
-                .filter(|entry| entry.flag == Flag::HardLink)
+                .filter(|entry| entry.stats.flag == Flag::HardLink)
                 .count(),
             2
         );
@@ -1564,7 +1192,7 @@ mod tests {
             let dir = scan_with(root.path(), &Filters::default(), Options::default(), true);
             let owner = dir
                 .entries()
-                .filter(|entry| entry.size >= 4096)
+                .filter(|entry| entry.stats.size >= 4096)
                 .map(|entry| entry.name)
                 .collect::<Vec<_>>();
             assert_eq!(owner, ["d1"]);
@@ -1601,7 +1229,7 @@ mod tests {
                     let dir = scan_with(root.path(), &Filters::default(), options, parallel);
                     let mut entries = Vec::new();
                     flatten(&dir, Path::new(""), &mut entries);
-                    (dir.size, dir.usage, dir.items, entries)
+                    (dir.stats.size, dir.stats.usage, dir.stats.items, entries)
                 };
                 let sequential = listed(false);
                 for _ in 0..20 {
@@ -1628,8 +1256,8 @@ mod tests {
                 parallel,
             );
             let selected = scan_with(root.path(), &typed, Options::default(), parallel);
-            assert_eq!(all.usage, selected.usage + own);
-            assert_eq!(all.size, selected.size);
+            assert_eq!(all.stats.usage, selected.stats.usage + own);
+            assert_eq!(all.stats.size, selected.stats.size);
         }
     }
 
@@ -1645,7 +1273,7 @@ mod tests {
             &Filters::default(),
             Options::default(),
         );
-        assert_eq!(dir.size, 1024);
+        assert_eq!(dir.stats.size, 1024);
     }
 
     #[test]
@@ -1657,7 +1285,7 @@ mod tests {
             ..Options::default()
         };
         let dir = scan(root.path(), &Filters::default(), options);
-        assert_eq!(child(&dir, "dangling").flag, Flag::NotRegular);
+        assert_eq!(child(&dir, "dangling").stats.flag, Flag::NotRegular);
     }
 
     #[test]
@@ -1688,8 +1316,11 @@ mod tests {
         );
         let linked = child(&dir, "linked");
         assert!(!linked.is_dir());
-        assert_eq!(linked.flag, Flag::NotRegular);
-        assert_eq!(dir.items, 2, "the link itself stays on the root filesystem");
+        assert_eq!(linked.stats.flag, Flag::NotRegular);
+        assert_eq!(
+            dir.stats.items, 2,
+            "the link itself stays on the root filesystem"
+        );
     }
 
     #[test]
@@ -1698,10 +1329,10 @@ mod tests {
         let dir = scan(root.path(), &Filters::default(), Options::default());
 
         let empty = child(&dir, "empty");
-        assert_eq!(empty.flag, Flag::Empty);
-        assert_eq!(empty.items, 1);
-        assert_eq!(empty.usage, own_blocks(&root.path().join("empty")));
-        assert_eq!(empty.size, crate::tree::EMPTY_DIR_SIZE);
+        assert_eq!(empty.stats.flag, Flag::Empty);
+        assert_eq!(empty.stats.items, 1);
+        assert_eq!(empty.stats.usage, own_blocks(&root.path().join("empty")));
+        assert_eq!(empty.stats.size, crate::tree::EMPTY_DIR_SIZE);
     }
 
     #[test]
@@ -1718,10 +1349,80 @@ mod tests {
 
         let full = scan(root.path(), &Filters::default(), Options::default());
         assert_eq!(
-            full.size - dir.size,
-            child(&full, "skipme").size,
+            full.stats.size - dir.stats.size,
+            child(&full, "skipme").stats.size,
             "exactly the skipped subtree drops out of the total"
         );
+    }
+
+    #[test]
+    fn hidden_directories_are_ignored_at_every_depth() {
+        let root = TempDir::new().unwrap();
+        fs::create_dir_all(root.path().join("a/b/.hidden")).unwrap();
+        fs::write(root.path().join("a/b/.hidden/file"), [1]).unwrap();
+        fs::write(root.path().join("a/b/.kept"), [1]).unwrap();
+        let mut filters = Filters::default();
+        filters.ignore_hidden(true);
+
+        let dir = scan(root.path(), &filters, Options::default());
+        assert_eq!(dir.stats.items, 4, "root, a, b and the hidden file");
+    }
+
+    #[test]
+    fn entries_of_unknown_type_are_resolved_when_visited() {
+        let root = fixture();
+        let options = Options::default();
+        let mut typed = Filters::default();
+        typed.types(Some(crate::filter::TypeFilter::Except(vec!["log".into()])));
+        fs::write(root.path().join("dropped.log"), [1]).unwrap();
+        for filters in [&Filters::default(), &typed] {
+            let expected = scan(root.path(), filters, options);
+            let progress = Progress::default();
+            let dirfd = open_dir(rustix::fs::CWD, root.path(), false).unwrap();
+            let stat = stat_dir(&dirfd).unwrap();
+            let walk = Walk::new(filters, options, &progress, 1, &stat);
+
+            // Some filesystems leave every type to `statx`.
+            let mut listing = read_listing(&dirfd, &Filters::default()).unwrap();
+            assert!(listing.subdirs.iter().all(|subdir| !subdir.untyped));
+            let files = std::mem::take(&mut listing.files);
+            listing.subdirs.extend(files.iter().map(|&name| Subdir {
+                name,
+                untyped: true,
+            }));
+            for subdir in &mut listing.subdirs {
+                subdir.untyped = true;
+            }
+            listing.sort();
+            let tasks = listing.subdirs.len();
+            let node = Arc::new(Node {
+                open: Open {
+                    parent: None,
+                    depth: 0,
+                    dirfd,
+                    path: Some(root.path().to_path_buf()),
+                    listing,
+                },
+                dir: Mutex::new(walk.new_dir(root.path().as_os_str(), &stat)),
+                results: (0..tasks).map(|_| Mutex::new(None)).collect(),
+                pending: AtomicUsize::new(tasks),
+            });
+            for slot in 0..tasks {
+                let parent = node.clone();
+                pool::run(1, Task::Subdir { parent, slot }, |task, spawner| {
+                    walk.execute(task, spawner)
+                });
+            }
+
+            let dir = walk.root.into_inner().unwrap().expect("a finished root");
+            assert_eq!(dir.stats, expected.stats);
+            let listed = |dir: &Dir| {
+                let mut entries = Vec::new();
+                flatten(dir, Path::new(""), &mut entries);
+                entries
+            };
+            assert_eq!(listed(&dir), listed(&expected));
+        }
     }
 
     #[test]
@@ -1738,10 +1439,10 @@ mod tests {
         );
 
         assert_eq!(
-            capped.size, deep.size,
+            capped.stats.size, deep.stats.size,
             "capping storage must not change the totals"
         );
-        assert_eq!(capped.items, deep.items);
+        assert_eq!(capped.stats.items, deep.stats.items);
 
         let nested = child(&capped, "nested").dir.expect("nested is a directory");
         assert_eq!(
@@ -1749,7 +1450,10 @@ mod tests {
             0,
             "entries below the cap are counted but not stored"
         );
-        assert!(nested.size >= 2048, "yet its size still includes the leaf");
+        assert!(
+            nested.stats.size >= 2048,
+            "yet its size still includes the leaf"
+        );
     }
 
     #[test]
@@ -1769,8 +1473,11 @@ mod tests {
                 Options::default(),
                 parallel,
             );
-            assert_eq!(dir.items, 302, "300 directories, the file, and the root");
-            assert!(dir.size >= 1024, "the deepest file is still counted");
+            assert_eq!(
+                dir.stats.items, 302,
+                "300 directories, the file, and the root"
+            );
+            assert!(dir.stats.size >= 1024, "the deepest file is still counted");
         }
     }
 
@@ -1786,7 +1493,7 @@ mod tests {
         let dir = scan(root.path(), &filters, Options::default());
         assert!(dir.entries().any(|e| e.name == "keep.txt"));
         assert!(dir.entries().all(|e| e.name != "drop.log"));
-        assert_eq!(dir.items, 2, "the root plus the one surviving file");
+        assert_eq!(dir.stats.items, 2, "the root plus the one surviving file");
     }
 
     #[test]
@@ -1799,10 +1506,10 @@ mod tests {
         filters.types(Some(crate::filter::TypeFilter::Only(vec!["txt".into()])));
         let dir = scan(root.path(), &filters, Options::default());
 
-        assert_eq!(dir.items, 3);
+        assert_eq!(dir.stats.items, 3);
         assert_eq!(dir.entries().count(), 2);
-        assert_eq!(dir.size, 3072);
-        assert_ne!(dir.flag, Flag::Empty);
+        assert_eq!(dir.stats.size, 3072);
+        assert_ne!(dir.stats.flag, Flag::Empty);
     }
 
     #[test]
@@ -1820,8 +1527,8 @@ mod tests {
         let dir = scan(root.path(), &Filters::default(), Options::default());
 
         if fs::read_dir(&locked).is_err() {
-            assert_eq!(child(&dir, "locked").flag, Flag::Unreadable);
-            assert_eq!(dir.flag, Flag::ChildUnreadable);
+            assert_eq!(child(&dir, "locked").stats.flag, Flag::Unreadable);
+            assert_eq!(dir.stats.flag, Flag::ChildUnreadable);
         }
 
         fs::set_permissions(

@@ -5,8 +5,6 @@ src/delete.rs: replace | with & in open_dir
 src/filter.rs: delete ! in normalize_path
 src/filter.rs: replace + with * in Filters::accepts_mtime
 src/filter.rs: replace + with - in Filters::accepts_mtime
-src/filter.rs: replace Filters::has_dir_filter -> bool with true
-src/filter.rs: replace Filters::has_file_filter -> bool with true
 src/filter.rs: replace Filters::needs_path -> bool with true
 src/filter.rs: replace || with && in Filters::selects_files
 src/format.rs: replace + with * in scale
@@ -38,71 +36,28 @@ src/report.rs: replace != with == in write_dir
 src/report.rs: replace && with || in write_dir
 src/report.rs: replace > with == in <impl Read for DepthLimited<R>>::read
 src/report.rs: replace > with >= in <impl Read for DepthLimited<R>>::read
-src/scan/mod.rs: delete ! in Progress::enter
-src/scan/mod.rs: delete ! in Walk<'_>::open_node
-src/scan/mod.rs: delete ! in Walk<'_>::open_node
-src/scan/mod.rs: delete match arm FileType::Unknown in Walk<'_>::open_node
-src/scan/mod.rs: replace != with == in Walk<'_>::enter_dir
-src/scan/mod.rs: replace && with || in Walk<'_>::enter_dir
-src/scan/mod.rs: replace && with || in Walk<'_>::open_node
-src/scan/mod.rs: replace && with || in Walk<'_>::open_node
-src/scan/mod.rs: replace && with || in Walk<'_>::open_node
-src/scan/mod.rs: replace && with || in Walk<'_>::open_node
-src/scan/mod.rs: replace && with || in Walk<'_>::resolve_candidate
-src/scan/mod.rs: replace && with || in Walk<'_>::resolve_candidate
+src/scan/mod.rs: replace && with || in Walk<'a>::read
+src/scan/mod.rs: replace && with || in Walk<'a>::read
 src/scan/mod.rs: replace && with || in run
 src/scan/mod.rs: replace && with || in run_once
 src/scan/mod.rs: replace * with +
 src/scan/mod.rs: replace * with + in file_sizes
 src/scan/mod.rs: replace * with + in file_sizes
 src/scan/mod.rs: replace * with / in file_sizes
-src/scan/mod.rs: replace + with * in Walk<'_>::enter_dir
-src/scan/mod.rs: replace + with * in Walk<'_>::open_node
-src/scan/mod.rs: replace + with - in Walk<'_>::open_node
-src/scan/mod.rs: replace + with - in Walk<'_>::open_node
-src/scan/mod.rs: replace + with - in Walk<'_>::open_node
-src/scan/mod.rs: replace - with + in Walk<'_>::open_node
-src/scan/mod.rs: replace - with + in Walk<'_>::open_node
-src/scan/mod.rs: replace - with + in Walk<'_>::stat_chunk
-src/scan/mod.rs: replace << with >> in device_of
-src/scan/mod.rs: replace == with != in Walk<'_>::enter_dir
-src/scan/mod.rs: replace == with != in Walk<'_>::open_node
-src/scan/mod.rs: replace == with != in Walk<'_>::resolve_candidate
-src/scan/mod.rs: replace == with != in Walk<'_>::resolve_candidate
 src/scan/mod.rs: replace == with != in file_sizes
 src/scan/mod.rs: replace > with < in run
-src/scan/mod.rs: replace > with < in run_once
-src/scan/mod.rs: replace > with == in Walk<'_>::enter_dir
 src/scan/mod.rs: replace > with == in run
-src/scan/mod.rs: replace > with >= in Walk<'_>::enter_dir
-src/scan/mod.rs: replace > with >= in Walk<'_>::resolve_candidate
+src/scan/mod.rs: replace > with >= in Walk<'a>::stat_file
 src/scan/mod.rs: replace > with >= in file_sizes
 src/scan/mod.rs: replace > with >= in file_sizes
 src/scan/mod.rs: replace > with >= in run
-src/scan/mod.rs: replace > with >= in run_once
-src/scan/mod.rs: replace >= with < in Walk<'_>::open_node
+src/scan/mod.rs: replace >= with < in Walk<'a>::read
 src/scan/mod.rs: replace Progress::current_dir -> PathBuf with Default::default()
-src/scan/mod.rs: replace Progress::enabled -> bool with false
-src/scan/mod.rs: replace Progress::enabled -> bool with true
 src/scan/mod.rs: replace Progress::enter with ()
 src/scan/mod.rs: replace Progress::reset with ()
-src/scan/mod.rs: replace Walk<'_>::enter_untyped with ()
-src/scan/mod.rs: replace ^ with & in InodeSet::insert
-src/scan/mod.rs: replace ^ with | in InodeSet::insert
-src/scan/mod.rs: replace device_of -> u64 with 0
-src/scan/mod.rs: replace device_of -> u64 with 1
-src/scan/mod.rs: replace match guard aggregate_only with false in Walk<'_>::open_node
-src/scan/mod.rs: replace match guard err.kind() == io::ErrorKind::NotFound with false in Walk<'_>::enter_dir
-src/scan/mod.rs: replace match guard err.kind() == io::ErrorKind::NotFound with false in Walk<'_>::enter_dir
-src/scan/mod.rs: replace match guard err.kind() == io::ErrorKind::NotFound with false in Walk<'_>::resolve_candidate
-src/scan/mod.rs: replace match guard err.kind() == io::ErrorKind::NotFound with true in Walk<'_>::enter_dir
-src/scan/mod.rs: replace match guard err.kind() == io::ErrorKind::NotFound with true in Walk<'_>::resolve_candidate
-src/scan/mod.rs: replace | with & in device_of
 src/scan/mod.rs: replace | with & in file_sizes
 src/scan/mod.rs: replace | with & in open_dir
 src/scan/mod.rs: replace | with & in open_dir
-src/scan/mod.rs: replace |= with &= in Walk<'_>::complete
-src/scan/mod.rs: replace |= with &= in Walk<'_>::complete
 src/scan/mod.rs: replace |= with &= in file_sizes
 src/scan/mod.rs: replace |= with &= in open_dir
 src/scan/pool.rs: delete ! in Pool<T>::has_work
@@ -126,9 +81,7 @@ src/scan/pool.rs: replace Pool<T>::wake_all with ()
 src/scan/pool.rs: replace Pool<T>::wake_one with ()
 src/scan/pool.rs: replace || with && in Pool<T>::has_work
 src/scan/pool.rs: replace || with && in Pool<T>::maybe_grow
-src/tree.rs: replace > with >= in Dir::finish
 src/tree.rs: replace Flag::as_char -> char with Default::default()
-src/tree.rs: replace || with && in Dir::finish
 src/tui.rs: delete ! in event_loop
 src/tui.rs: delete ! in event_loop
 src/tui.rs: delete match arm KeyCode::Backspace in Model::confirm_key

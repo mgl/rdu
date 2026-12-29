@@ -138,11 +138,11 @@ impl Model {
 
     /// Current directory path.
     pub fn current_path(&self) -> PathBuf {
-        let mut path = PathBuf::from(self.tree.fs_name());
+        let mut path = PathBuf::from(&self.tree.name);
         let mut dir = &self.tree;
         for &index in &self.path {
             dir = &dir.dirs[index];
-            path.push(dir.fs_name());
+            path.push(&*dir.name);
         }
         path
     }
@@ -152,7 +152,7 @@ impl Model {
         let mut dir = &self.tree;
         for &index in &self.path {
             dir = &dir.dirs[index];
-            path.push(dir.fs_name());
+            path.push(&*dir.name);
         }
         path
     }
@@ -192,12 +192,12 @@ impl Model {
             .into_iter()
             .filter(|entry| needle.is_empty() || entry.name.to_lowercase().contains(&needle))
             .map(|entry| Child {
-                name: entry.name.to_string(),
+                name: entry.name.into_owned(),
                 fs_name: entry.fs_name.to_owned(),
-                size: entry.size,
-                usage: entry.usage,
-                items: entry.items,
-                flag: entry.flag,
+                size: entry.stats.size,
+                usage: entry.stats.usage,
+                items: entry.stats.items,
+                flag: entry.stats.flag,
                 dir_index: entry.dir_index,
             })
             .collect()
@@ -341,7 +341,7 @@ impl Model {
                 .current()
                 .dirs
                 .iter()
-                .position(|dir| dir.fs_name() == name.as_os_str())
+                .position(|dir| *dir.name == *name.as_os_str())
             else {
                 break;
             };
@@ -417,13 +417,13 @@ pub fn run(
     model.set_apparent(apparent);
     model.size_format = size_format;
     if refresh.is_some() {
-        model.batch = Some(Batch::new(std::path::Path::new(model.tree.fs_name()))?);
+        model.batch = Some(Batch::new(std::path::Path::new(&model.tree.name))?);
     }
 
     let mut terminal = enter()?;
     let result = event_loop(&mut terminal, &mut model, refresh);
     leave(&mut terminal)?;
-    result.map(|()| model.tree.flag)
+    result.map(|()| model.tree.stats.flag)
 }
 
 fn enter() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
@@ -476,7 +476,7 @@ fn event_loop(
                 };
                 let refreshed = match completed.tree {
                     Ok(tree) => {
-                        let complete = !tree.flag.is_incomplete();
+                        let complete = !tree.stats.flag.is_incomplete();
                         if let Some(batch) = &mut model.batch {
                             batch.update_estimates(&tree);
                         }
@@ -491,7 +491,7 @@ fn event_loop(
                         "\nRescan failed: {err}. Displayed totals are stale; deletion is disabled. Quit and scan again."
                     ));
                         model.batch = None;
-                        model.tree.mark_child_unreadable();
+                        model.tree.stats.mark_child_unreadable();
                         false
                     }
                 };
@@ -610,7 +610,7 @@ fn view(frame: &mut ratatui::Frame, model: &Model) {
 
 fn header(frame: &mut ratatui::Frame, area: Rect, model: &Model) {
     let dir = model.current();
-    let total = dir.shown_size(model.apparent);
+    let total = dir.stats.shown_size(model.apparent);
     let sort = match model.sort {
         SortBy::Usage | SortBy::ApparentSize => "size",
         SortBy::Name => "name",
@@ -627,7 +627,7 @@ fn header(frame: &mut ratatui::Frame, area: Rect, model: &Model) {
         " {} — {}, {} items",
         escape_name(&model.current_path().to_string_lossy()),
         format_size(total, model.size_format),
-        format_number(dir.items)
+        format_number(dir.stats.items)
     );
 
     frame.render_widget(
@@ -847,7 +847,7 @@ fn help_text() -> Vec<Line<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::FileStats;
+    use crate::tree::Stats;
 
     fn press(model: &mut Model, code: KeyCode) {
         model.on_key(KeyEvent::new(code, KeyModifiers::NONE));
@@ -861,13 +861,13 @@ mod tests {
     /// ```
     fn sample() -> Dir {
         let mut root = Dir::new("/tmp/sample");
-        root.push_file("big.bin", FileStats::plain(8192, 8192, 300));
-        root.push_file("small.txt", FileStats::plain(1024, 1024, 100));
+        root.push_file("big.bin", Stats::file(8192, 8192, 300));
+        root.push_file("small.txt", Stats::file(1024, 1024, 100));
 
         let mut docs = Dir::new("docs");
-        docs.push_file("notes.md", FileStats::plain(4096, 4096, 200));
+        docs.push_file("notes.md", Stats::file(4096, 4096, 200));
         let mut deep = Dir::new("deep");
-        deep.push_file("leaf", FileStats::plain(2048, 2048, 150));
+        deep.push_file("leaf", Stats::file(2048, 2048, 150));
         deep.finish(1);
         docs.push_dir(deep);
         docs.finish(2);
@@ -1032,8 +1032,8 @@ mod tests {
         std::fs::create_dir(root.path().join("folder")).unwrap();
         std::fs::write(root.path().join("folder/file"), "data").unwrap();
         let mut model = live_model(root.path());
-        let old_items = model.tree.items;
-        let old_usage = model.tree.usage;
+        let old_items = model.tree.stats.items;
+        let old_usage = model.tree.stats.usage;
         press(&mut model, KeyCode::Right);
         press(&mut model, KeyCode::Char('d'));
         model.batch.as_mut().unwrap().apply().unwrap();
@@ -1041,9 +1041,9 @@ mod tests {
         model.replace_tree(refreshed);
         assert!(model.current_path().ends_with("folder"));
         assert!(model.rows().is_empty());
-        assert_eq!(model.tree.items, old_items - 1);
-        assert!(model.tree.usage < old_usage);
-        assert_eq!(model.current().flag, Flag::Empty);
+        assert_eq!(model.tree.stats.items, old_items - 1);
+        assert!(model.tree.stats.usage < old_usage);
+        assert_eq!(model.current().stats.flag, Flag::Empty);
     }
 
     #[test]
@@ -1118,8 +1118,8 @@ mod tests {
     #[test]
     fn apparent_mode_sorts_by_apparent_size() {
         let mut root = Dir::new("root");
-        root.push_file("sparse", FileStats::plain(8192, 0, 0));
-        root.push_file("allocated", FileStats::plain(1024, 4096, 0));
+        root.push_file("sparse", Stats::file(8192, 0, 0));
+        root.push_file("allocated", Stats::file(1024, 4096, 0));
         let mut model = Model::new(root);
 
         assert_eq!(model.rows()[0].name, "allocated");
@@ -1161,7 +1161,7 @@ mod tests {
     fn long_lists_draw_the_page_that_contains_the_cursor() {
         let mut root = Dir::new("/tmp/long");
         for index in 0..100 {
-            root.push_file(format!("file{index:03}"), FileStats::plain(1, 1, 0));
+            root.push_file(format!("file{index:03}"), Stats::file(1, 1, 0));
         }
         let mut model = Model::new(root);
         press(&mut model, KeyCode::Char('n'));
@@ -1258,7 +1258,7 @@ mod tests {
     #[test]
     fn rendered_names_escape_terminal_controls() {
         let mut root = Dir::new("/tmp/root\n\u{202e}");
-        root.push_file("bad\u{1b}\r\u{7f}", FileStats::plain(8, 8, 0));
+        root.push_file("bad\u{1b}\r\u{7f}", Stats::file(8, 8, 0));
         let model = Model::new(root);
 
         let screen = render(&model, 100, 10);

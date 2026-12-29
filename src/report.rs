@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::tree::{Dir, FileStats, Flag, MAX_DEPTH};
+use crate::tree::{Dir, Flag, MAX_DEPTH, Stats};
 
 /// Optional fields emitted by an export.
 #[derive(Debug, Clone, Copy)]
@@ -79,21 +79,21 @@ pub fn export<W: Write>(
 
 fn write_dir<W: Write>(dir: &Dir, writer: &mut W, attributes: Attributes) -> io::Result<()> {
     write!(writer, "[{{\"name\":")?;
-    write_name(writer, dir.fs_name())?;
+    write_name(writer, &dir.name)?;
 
     if attributes.apparent_size {
-        write!(writer, ",\"asize\":{}", dir.size)?;
+        write!(writer, ",\"asize\":{}", dir.stats.size)?;
     }
     if attributes.disk_size {
-        write!(writer, ",\"dsize\":{}", dir.usage)?;
+        write!(writer, ",\"dsize\":{}", dir.stats.usage)?;
     }
     if attributes.items {
-        write!(writer, ",\"items\":{}", dir.items)?;
+        write!(writer, ",\"items\":{}", dir.stats.items)?;
     }
-    if attributes.mtime && dir.mtime != 0 {
-        write!(writer, ",\"mtime\":{}", dir.mtime)?;
+    if attributes.mtime && dir.stats.mtime != 0 {
+        write!(writer, ",\"mtime\":{}", dir.stats.mtime)?;
     }
-    match dir.flag {
+    match dir.stats.flag {
         Flag::Unreadable => write!(writer, ",\"read_error\":true")?,
         Flag::ChildUnreadable => write!(writer, ",\"child_read_error\":true")?,
         Flag::Empty => write!(writer, ",\"empty\":true")?,
@@ -108,19 +108,19 @@ fn write_dir<W: Write>(dir: &Dir, writer: &mut W, attributes: Attributes) -> io:
             None => {
                 write!(writer, "{{\"name\":")?;
                 write_name(writer, entry.fs_name)?;
-                if attributes.apparent_size && entry.size != 0 {
-                    write!(writer, ",\"asize\":{}", entry.size)?;
+                if attributes.apparent_size && entry.stats.size != 0 {
+                    write!(writer, ",\"asize\":{}", entry.stats.size)?;
                 }
-                if attributes.disk_size && entry.usage != 0 {
-                    write!(writer, ",\"dsize\":{}", entry.usage)?;
+                if attributes.disk_size && entry.stats.usage != 0 {
+                    write!(writer, ",\"dsize\":{}", entry.stats.usage)?;
                 }
-                if attributes.mtime && entry.mtime != 0 {
-                    write!(writer, ",\"mtime\":{}", entry.mtime)?;
+                if attributes.mtime && entry.stats.mtime != 0 {
+                    write!(writer, ",\"mtime\":{}", entry.stats.mtime)?;
                 }
-                if attributes.not_regular && entry.flag == Flag::NotRegular {
+                if attributes.not_regular && entry.stats.flag == Flag::NotRegular {
                     write!(writer, ",\"notreg\":true")?;
                 }
-                if entry.flag == Flag::HardLink {
+                if entry.stats.flag == Flag::HardLink {
                     write!(writer, ",\"hlnkc\":true")?;
                 }
                 write!(writer, "}}")?;
@@ -249,14 +249,13 @@ fn read_dir(items: &[Value], child: bool) -> io::Result<Dir> {
                 } else {
                     Flag::Ok
                 };
-                let mut stats = FileStats::plain(
+                // The exported totals already leave out repeated hard links.
+                let stats = Stats::file(
                     nonnegative_number(file.get("asize"), "asize")?,
                     nonnegative_number(file.get("dsize"), "dsize")?,
                     number(file.get("mtime"), "mtime")?,
                 )
                 .with_flag(flag);
-                // Hard links were already included in the exported totals.
-                stats.counted = flag != Flag::HardLink;
                 push_file_checked(&mut dir, &name, stats)?;
             }
             other => return Err(bad_data(&format!("unexpected tree element: {other}"))),
@@ -265,43 +264,49 @@ fn read_dir(items: &[Value], child: bool) -> io::Result<Dir> {
 
     // Preserve recorded totals that are not recoverable from children.
     if let Some(items) = header.get("items") {
-        dir.items = dir.items.max(nonnegative_number(Some(items), "items")?);
+        dir.stats.items = dir
+            .stats
+            .items
+            .max(nonnegative_number(Some(items), "items")?);
     }
     if let Some(size) = header.get("asize") {
-        dir.size = dir.size.max(nonnegative_number(Some(size), "asize")?);
+        dir.stats.size = dir.stats.size.max(nonnegative_number(Some(size), "asize")?);
     }
     if let Some(usage) = header.get("dsize") {
-        dir.usage = dir.usage.max(nonnegative_number(Some(usage), "dsize")?);
+        dir.stats.usage = dir
+            .stats
+            .usage
+            .max(nonnegative_number(Some(usage), "dsize")?);
     }
-    dir.mtime = dir.mtime.max(number(header.get("mtime"), "mtime")?);
+    dir.stats.mtime = dir.stats.mtime.max(number(header.get("mtime"), "mtime")?);
     let read_error = flag_value(header, "read_error")?;
     let child_read_error = flag_value(header, "child_read_error")?;
     let empty = flag_value(header, "empty")?;
     if read_error {
-        dir.flag = Flag::Unreadable;
+        dir.stats.flag = Flag::Unreadable;
     } else if child_read_error {
-        dir.flag = Flag::ChildUnreadable;
+        dir.stats.flag = Flag::ChildUnreadable;
     } else if empty {
-        dir.flag = Flag::Empty;
+        dir.stats.flag = Flag::Empty;
     }
 
     Ok(dir)
 }
 
-fn push_file_checked(dir: &mut Dir, name: &OsStr, stats: FileStats) -> io::Result<()> {
-    checked_sum(dir.items, 1, "items")?;
-    if stats.counted {
-        checked_sum(dir.size, stats.size, "asize")?;
-        checked_sum(dir.usage, stats.usage, "dsize")?;
+fn push_file_checked(dir: &mut Dir, name: &OsStr, stats: Stats) -> io::Result<()> {
+    checked_sum(dir.stats.items, 1, "items")?;
+    if stats.flag != Flag::HardLink {
+        checked_sum(dir.stats.size, stats.size, "asize")?;
+        checked_sum(dir.stats.usage, stats.usage, "dsize")?;
     }
     dir.push_file(name, stats);
     Ok(())
 }
 
 fn push_dir_checked(dir: &mut Dir, child: Dir) -> io::Result<()> {
-    checked_sum(dir.items, child.items, "items")?;
-    checked_sum(dir.size, child.size, "asize")?;
-    checked_sum(dir.usage, child.usage, "dsize")?;
+    checked_sum(dir.stats.items, child.stats.items, "items")?;
+    checked_sum(dir.stats.size, child.stats.size, "asize")?;
+    checked_sum(dir.stats.usage, child.stats.usage, "dsize")?;
     dir.push_dir(child);
     Ok(())
 }
@@ -393,18 +398,18 @@ mod tests {
 
     fn sample() -> Dir {
         let mut root = Dir::new("/tmp/sample");
-        root.push_file("plain.txt", FileStats::plain(4096, 4096, 1_700_000_000));
+        root.push_file("plain.txt", Stats::file(4096, 4096, 1_700_000_000));
         root.push_file(
             "link",
-            FileStats::plain(12, 0, 1_700_000_100).with_flag(Flag::NotRegular),
+            Stats::file(12, 0, 1_700_000_100).with_flag(Flag::NotRegular),
         );
         root.push_file(
             "copy",
-            FileStats::plain(0, 0, 1_700_000_200).with_flag(Flag::HardLink),
+            Stats::file(0, 0, 1_700_000_200).with_flag(Flag::HardLink),
         );
 
         let mut sub = Dir::new("sub");
-        sub.push_file("deep.bin", FileStats::plain(8192, 8192, 1_700_000_300));
+        sub.push_file("deep.bin", Stats::file(8192, 8192, 1_700_000_300));
         sub.finish(1);
         root.push_dir(sub);
         root.finish(4);
@@ -423,14 +428,14 @@ mod tests {
         let restored = round_trip(&original, Attributes::default());
 
         assert_eq!(restored.name, original.name);
-        assert_eq!(restored.size, original.size);
-        assert_eq!(restored.usage, original.usage);
-        assert_eq!(restored.items, original.items);
-        assert_eq!(restored.mtime, original.mtime);
+        assert_eq!(restored.stats.size, original.stats.size);
+        assert_eq!(restored.stats.usage, original.stats.usage);
+        assert_eq!(restored.stats.items, original.stats.items);
+        assert_eq!(restored.stats.mtime, original.stats.mtime);
 
         let names: Vec<_> = restored.entries().map(|e| e.name).collect();
-        assert!(names.contains(&"plain.txt"));
-        assert!(names.contains(&"sub"));
+        assert!(names.iter().any(|name| name == "plain.txt"));
+        assert!(names.iter().any(|name| name == "sub"));
 
         let sub = restored
             .entries()
@@ -455,9 +460,9 @@ mod tests {
             .and_then(|entry| entry.dir)
             .expect("empty directory survived");
 
-        assert_eq!(empty.size, crate::tree::EMPTY_DIR_SIZE);
-        assert_eq!(empty.flag, Flag::Empty);
-        assert_eq!(restored.size, root.size);
+        assert_eq!(empty.stats.size, crate::tree::EMPTY_DIR_SIZE);
+        assert_eq!(empty.stats.flag, Flag::Empty);
+        assert_eq!(restored.stats.size, root.stats.size);
     }
 
     #[test]
@@ -468,6 +473,7 @@ mod tests {
                 .entries()
                 .find(|e| e.name == name)
                 .expect("entry present")
+                .stats
                 .flag
         };
 
@@ -479,10 +485,10 @@ mod tests {
     #[test]
     fn incomplete_scan_state_survives_the_round_trip() {
         let mut original = sample();
-        original.flag = Flag::ChildUnreadable;
+        original.stats.flag = Flag::ChildUnreadable;
 
         let restored = round_trip(&original, Attributes::default());
-        assert_eq!(restored.flag, Flag::ChildUnreadable);
+        assert_eq!(restored.stats.flag, Flag::ChildUnreadable);
     }
 
     #[test]
@@ -518,11 +524,11 @@ mod tests {
     #[test]
     fn names_needing_escapes_survive() {
         let mut dir = Dir::new("/tmp/od\"d");
-        dir.push_file("new\nline\t\"quoted\"", FileStats::plain(10, 10, 5));
+        dir.push_file("new\nline\t\"quoted\"", Stats::file(10, 10, 5));
         dir.finish(1);
 
         let restored = round_trip(&dir, Attributes::default());
-        assert_eq!(restored.name.as_ref(), "/tmp/od\"d");
+        assert_eq!(&*restored.name, "/tmp/od\"d");
         assert_eq!(
             restored.entries().next().unwrap().name,
             "new\nline\t\"quoted\""
@@ -533,7 +539,7 @@ mod tests {
     fn non_utf8_names_survive_export_and_import() {
         let mut dir = Dir::new("/tmp/root");
         let raw = OsStr::from_bytes(b"bad\xff");
-        dir.push_file(raw, FileStats::plain(10, 10, 5));
+        dir.push_file(raw, Stats::file(10, 10, 5));
         dir.finish(1);
 
         let mut buffer = Vec::new();
@@ -565,7 +571,7 @@ mod tests {
         with_tree_stack(|| {
             let nested = |levels: usize| {
                 let mut dir = Dir::new("d");
-                dir.push_file("[\"{\\", FileStats::plain(1, 1, 1));
+                dir.push_file("[\"{\\", Stats::file(1, 1, 1));
                 for _ in 1..levels {
                     let mut parent = Dir::new("d");
                     parent.push_dir(dir);
@@ -573,13 +579,13 @@ mod tests {
                 }
                 let mut buffer = Vec::new();
                 export(&dir, &mut buffer, Attributes::default(), "t", 0).unwrap();
-                (dir.items, import(buffer.as_slice()))
+                (dir.stats.items, import(buffer.as_slice()))
             };
             // ThreadSanitizer records calls in a fixed-size stack that this much
             // recursion overflows. Every other test run covers the real limit.
             let deepest = if cfg!(tsan) { MAX_DEPTH / 8 } else { MAX_DEPTH };
             let (items, restored) = nested(deepest);
-            assert_eq!(restored.unwrap().items, items);
+            assert_eq!(restored.unwrap().stats.items, items);
             if cfg!(tsan) {
                 return;
             }
@@ -604,9 +610,9 @@ mod tests {
             br#"[1,2,{},[{"name":"/root","read_error":false},{"name":"x","asize":10,"dsize":10,"hlnkc":false,"notreg":false}]]"#;
         let restored = import(false_flags.as_slice()).unwrap();
         let entry = restored.entries().next().unwrap();
-        assert_eq!(entry.flag, Flag::Ok);
-        assert_eq!(restored.size, 10);
-        assert_eq!(restored.flag, Flag::Ok);
+        assert_eq!(entry.stats.flag, Flag::Ok);
+        assert_eq!(restored.stats.size, 10);
+        assert_eq!(restored.stats.flag, Flag::Ok);
 
         let bad_number = br#"[1,2,{},[{"name":"/root"},{"name":"x","asize":"10"}]]"#;
         assert!(import(bad_number.as_slice()).is_err());

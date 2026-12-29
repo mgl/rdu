@@ -202,7 +202,7 @@ jobs:
         include:
           # Includes LeakSanitizer: any memory still lost at exit is an error.
           - sanitizer: address
-          # Checks the scanner's `unsafe impl Sync` for data races.
+          # Checks how the scanner's workers share results, dependencies included.
           - sanitizer: thread
             arguments: -Zbuild-std
             rustflags: --cfg tsan

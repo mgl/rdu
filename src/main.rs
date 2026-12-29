@@ -238,10 +238,9 @@ fn run(cli: &Cli) -> Fallible {
     let size_format = SizeFormat::new(cli.si, cli.no_prefix, cli.show_in_kib);
 
     if cli.interactive() {
-        let flag = tree.flag;
+        let flag = tree.stats.flag;
         let refresh: Option<tui::Refresh> = if cli.input_file.is_none() {
-            let root = tree.fs_name().to_owned();
-            let root = PathBuf::from(root);
+            let root = PathBuf::from(&tree.name);
             let filters = build_filters(cli, &root)?;
             let options = scan_options(cli);
             let workers = worker_count(cli);
@@ -277,7 +276,7 @@ fn run(cli: &Cli) -> Fallible {
                 attributes,
             )?;
         }
-        return ensure_complete(tree.flag);
+        return ensure_complete(tree.stats.flag);
     }
 
     let mut printer = Printer::new(&mut out, size_format, color);
@@ -293,7 +292,7 @@ fn run(cli: &Cli) -> Fallible {
     }
 
     out.flush()?;
-    ensure_complete(tree.flag)
+    ensure_complete(tree.stats.flag)
 }
 
 fn write_report(
@@ -575,8 +574,8 @@ mod tests {
     #[test]
     fn incomplete_trees_return_an_error() {
         let mut tree = tree::Dir::new("/tmp/root");
-        tree.flag = tree::Flag::ChildUnreadable;
-        assert!(ensure_complete(tree.flag).is_err());
+        tree.stats.flag = tree::Flag::ChildUnreadable;
+        assert!(ensure_complete(tree.stats.flag).is_err());
     }
 
     #[test]

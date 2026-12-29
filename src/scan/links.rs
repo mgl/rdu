@@ -6,93 +6,60 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::tree::{Correction, Dir, FileStats, Flag};
+use super::Identity;
+use crate::tree::{Correction, Dir, Flag, Stats};
 
 /// One name of a shared inode, found while reading a directory.
 pub struct Sighting {
-    pub device: u64,
-    pub inode: u64,
-    /// Index in the directory's listing.
-    pub entry: u32,
+    pub identity: Identity,
+    pub name: Box<[u8]>,
     /// Whether the walk charged the inode to this name.
     pub charged: bool,
-    /// Statistics to use when this name owns the inode.
-    pub owned: FileStats,
+    /// Measurements to use when this name owns the inode.
+    pub owned: Stats,
 }
 
-struct SharedFile {
-    device: u64,
-    inode: u64,
-    directory: Arc<[u8]>,
-    name: Box<[u8]>,
-    charged: bool,
-    owned: FileStats,
-}
+/// Path below the scan root, each component NUL-terminated.
+type Location = Arc<[u8]>;
 
-/// Every name of every shared inode met during a walk.
+/// Every name of every shared inode met during a walk, by directory.
 #[derive(Default)]
-pub struct SharedFiles(Mutex<Vec<SharedFile>>);
+pub struct SharedFiles(Mutex<Vec<(Location, Vec<Sighting>)>>);
 
 impl SharedFiles {
-    /// Records names found in `directory`, whose components are NUL-terminated.
-    pub fn record<'a>(
-        &self,
-        directory: Vec<u8>,
-        sightings: Vec<Sighting>,
-        name: impl Fn(u32) -> &'a [u8],
-    ) {
-        let directory: Arc<[u8]> = directory.into();
-        let files: Vec<_> = sightings
-            .into_iter()
-            .map(|sighting| SharedFile {
-                device: sighting.device,
-                inode: sighting.inode,
-                directory: directory.clone(),
-                name: name(sighting.entry).into(),
-                charged: sighting.charged,
-                owned: sighting.owned,
-            })
-            .collect();
-        self.0.lock().expect("shared files").extend(files);
+    /// Records names found in `directory`.
+    pub fn record(&self, directory: Vec<u8>, sightings: Vec<Sighting>) {
+        let mut directories = self.0.lock().expect("shared files");
+        directories.push((directory.into(), sightings));
     }
 
     /// Moves each charge to the first name in walk order.
     pub fn settle(self, root: &mut Dir) {
-        let mut files = self.0.into_inner().expect("shared files");
+        let directories = self.0.into_inner().expect("shared files");
+        let mut files: Vec<(&Location, &Sighting)> = directories
+            .iter()
+            .flat_map(|(directory, sightings)| sightings.iter().map(move |file| (directory, file)))
+            .collect();
         // NUL sorts before every name byte, so this places the files of a
         // directory before those of its subdirectories, each in name order.
-        files.sort_unstable_by(|a, b| {
-            (a.device, a.inode, &a.directory, &a.name).cmp(&(
-                b.device,
-                b.inode,
-                &b.directory,
-                &b.name,
-            ))
-        });
+        files.sort_unstable_by_key(|(directory, file)| (file.identity, *directory, &file.name));
 
         let mut corrections = Vec::new();
-        for names in files.chunk_by(|a, b| (a.device, a.inode) == (b.device, b.inode)) {
-            let Some(charged) = names.iter().position(|file| file.charged) else {
+        for names in files.chunk_by(|(_, a), (_, b)| a.identity == b.identity) {
+            let charged = names.iter().position(|(_, file)| file.charged);
+            let Some(charged @ 1..) = charged else {
                 continue;
             };
-            if charged == 0 {
-                continue;
-            }
-            let (owner, previous) = (&names[0], &names[charged]);
-            corrections.push(Correction {
-                directory: owner.directory.clone(),
-                name: owner.name.clone(),
-                size: owner.owned.size,
-                usage: owner.owned.usage,
-                flag: owner.owned.flag,
-            });
-            corrections.push(Correction {
-                directory: previous.directory.clone(),
-                name: previous.name.clone(),
-                size: -previous.owned.size,
-                usage: -previous.owned.usage,
-                flag: Flag::HardLink,
-            });
+            let correction = |(directory, file): (&Location, &Sighting), sign, flag| Correction {
+                directory: directory.clone(),
+                name: file.name.clone(),
+                size: sign * file.owned.size,
+                usage: sign * file.owned.usage,
+                flag,
+            };
+            let (owner, previous) = (names[0], names[charged]);
+            corrections.push(correction(owner, 1, owner.1.owned.flag));
+            corrections.push(correction(previous, -1, Flag::HardLink));
         }
         corrections.sort_unstable_by(|a, b| a.directory.cmp(&b.directory));
         root.correct(&corrections);

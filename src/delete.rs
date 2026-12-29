@@ -212,10 +212,10 @@ impl Batch {
                     break;
                 };
                 if components.peek().is_none() {
-                    pending.usage = if entry.flag == crate::tree::Flag::HardLink {
+                    pending.usage = if entry.stats.flag == crate::tree::Flag::HardLink {
                         0
                     } else {
-                        entry.usage
+                        entry.stats.usage
                     };
                 } else if let Some(child) = entry.dir {
                     dir = child;
@@ -596,7 +596,7 @@ mod tests {
         batch.toggle(Path::new("folder"), 8192).unwrap();
         let mut tree = crate::tree::Dir::new(root.path());
         let mut folder = crate::tree::Dir::new("folder");
-        folder.usage = 4096;
+        folder.stats.usage = 4096;
         tree.push_dir(folder);
         batch.update_estimates(&tree);
         assert_eq!(batch.usage(), 4096);
@@ -630,7 +630,7 @@ mod tests {
         assert_eq!(batch.usage(), stat.st_blocks * 512);
         let before = batch.usage();
         let mut tree = crate::tree::Dir::new(root.path());
-        tree.push_file("link", crate::tree::FileStats::plain(8192, 8192, 0));
+        tree.push_file("link", crate::tree::Stats::file(8192, 8192, 0));
         batch.update_estimates(&tree);
         assert_eq!(batch.usage(), before);
         assert_eq!(batch.apply().unwrap(), 1);
