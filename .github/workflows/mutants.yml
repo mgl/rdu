@@ -1,0 +1,88 @@
+name: Mutants
+
+on:
+  workflow_call:
+    inputs:
+      changed-only:
+        description: Mutate only the functions changed since the PR's base
+        type: boolean
+        default: false
+      shards:
+        description: JSON list of shard numbers
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  run:
+    name: shard ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Test mutants
+        run: |
+          arguments=(--shard "$SHARD" --jobs 2 --no-shuffle)
+          if [[ "$CHANGED_ONLY" == true ]]; then
+            git diff HEAD^1 HEAD -- src > "$RUNNER_TEMP/changes.diff"
+            arguments+=(--in-diff "$RUNNER_TEMP/changes.diff")
+          fi
+          status=0
+          cargo mutants "${arguments[@]}" || status=$?
+          # 2 and 3 mean missed and timed-out mutants, which the gate judges.
+          [[ $status -eq 0 || $status -eq 2 || $status -eq 3 ]]
+        env:
+          CHANGED_ONLY: ${{ inputs.changed-only }}
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-${{ matrix.shard }}
+          path: mutants.out
+          # A PR that changes no function has nothing to mutate.
+          if-no-files-found: ignore
+
+  gate:
+    needs: run
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-*
+          path: results
+      - name: Compare survivors with the baseline
+        run: |
+          shopt -s nullglob
+          outcomes=(results/*/outcomes.json)
+          if ((${#outcomes[@]} == 0)); then
+            if [[ "$CHANGED_ONLY" == true ]]; then
+              echo "No mutants in this change." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::A full run produced no results"
+            exit 1
+          fi
+          python3 scripts/ci/mutants_gate.py "${outcomes[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          CHANGED_ONLY: ${{ inputs.changed-only }}
