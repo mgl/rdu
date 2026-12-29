@@ -14,3 +14,19 @@ SHA512: 831994ca1e9770dfbbc3c8847aace881f17a560bba6361a7e6d858405d1ad0e52a173367
 Homepage: https://github.com/mgl/rdu
 Description: Very fast disk usage analyzer
 
+Package: rdu
+Architecture: arm64
+Version: 0.2.0
+Priority: optional
+Section: utils
+Maintainer: mgl <mgl@users.noreply.github.com>
+Installed-Size: 3591
+Filename: pool/main/rdu_0.2.0_arm64.deb
+Size: 1251556
+MD5sum: 025c69c82b3f306cf4fb6b1ca7bf9cfc
+SHA1: 7113319fc14b894a11502728d0688b445736d86f
+SHA256: 74dbab1402e6b9545405c5c66ed0f2acadfe270bcc038352b347606c0474a8c7
+SHA512: 552acf83d1eee7423ebb0f23f58ec8e2427923eb19d7197b4f46ff862263ccc84627b9c63a8953bf2cf254533760ef24ebe191035e6ba03b562c44aa5592ef76
+Homepage: https://github.com/mgl/rdu
+Description: Very fast disk usage analyzer
+
