@@ -298,21 +298,12 @@ jobs:
           fi
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-      - uses: actions/upload-pages-artifact@v5
-        with:
-          path: ${{ runner.temp }}/package-repository
 
-  deploy:
+  pages:
     if: github.ref_type == 'tag'
     needs: publish
-    runs-on: ubuntu-26.04
     permissions:
+      contents: read
       pages: write
       id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - uses: actions/configure-pages@v6
-      - uses: actions/deploy-pages@v5
-        id: deployment
+    uses: ./.github/workflows/pages.yml

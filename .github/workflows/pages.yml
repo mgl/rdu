@@ -1,15 +1,23 @@
 name: Pages
 
-# Publishes the package repository, which releases store on the gh-pages branch.
+# Publishes the documentation of `main` together with the APT and RPM repository,
+# which releases store on the gh-pages branch.
 on:
   push:
     branches: [main]
     paths:
       - ".github/workflows/pages.yml"
+      - "assets/**"
+      - "docs/**"
+      - "scripts/site.sh"
   pull_request:
     paths:
       - ".github/workflows/pages.yml"
+      - "assets/**"
+      - "docs/**"
+      - "scripts/site.sh"
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -23,18 +31,29 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
+      # A release runs on a tag, which may be older than the published pages.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name != 'pull_request' && 'main' || '' }}
+          persist-credentials: false
       - uses: actions/checkout@v7
         with:
           ref: gh-pages
+          path: packages
           persist-credentials: false
-      - name: Check that the site is complete
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Build the documentation
+        working-directory: docs
         run: |
-          mkdir site
-          git archive HEAD | tar -x -C site
-          # Existing installations read these URLs.
-          for file in rdu.asc apt/dists/stable/InRelease rpm/repodata/repomd.xml; do
-            test -s "site/$file"
-          done
+          npm ci
+          npm run build
+        env:
+          ASTRO_TELEMETRY_DISABLED: "1"
+      - name: Add the package repository
+        run: bash scripts/site.sh docs/dist packages site
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site

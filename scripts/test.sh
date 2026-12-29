@@ -47,4 +47,26 @@ done
 	expect_status 7 build_release "$here"
 )
 
+# The site keeps the package repository intact.
+(
+	work="$(mktemp -d)"
+	trap 'rm -rf -- "$work"' EXIT
+	mkdir -p "$work/docs" "$work/packages/apt/dists/stable" "$work/packages/rpm/repodata"
+	echo page >"$work/docs/index.html"
+	for file in rdu.asc apt/dists/stable/InRelease rpm/repodata/repomd.xml; do
+		echo "$file" >"$work/packages/$file"
+	done
+	expect_status 0 bash "$here/scripts/site.sh" "$work/docs" "$work/packages" "$work/site"
+	for file in rdu.asc apt/dists/stable/InRelease rpm/repodata/repomd.xml; do
+		expect_status 0 cmp "$work/packages/$file" "$work/site/$file"
+	done
+	expect_status 0 test -s "$work/site/index.html"
+
+	mkdir "$work/docs/apt"
+	expect_status 1 bash "$here/scripts/site.sh" "$work/docs" "$work/packages" "$work/conflict"
+	rmdir "$work/docs/apt"
+	: >"$work/packages/rdu.asc"
+	expect_status 1 bash "$here/scripts/site.sh" "$work/docs" "$work/packages" "$work/incomplete"
+)
+
 echo "script tests passed"
