@@ -1,22 +1,19 @@
 # Mutants that no test catches yet. Shrink this list; do not add to it unless a
 # mutant cannot change behavior. Regenerate from a full run's artifacts with:
 #   scripts/ci/mutants_gate.py --update mutants-*/outcomes.json
+src/cli.rs: delete ! in Cli::interactive
+src/cli.rs: delete ! in Cli::interactive
+src/cli.rs: replace && with || in Cli::interactive
+src/cli.rs: replace && with || in Cli::interactive
+src/cli.rs: replace && with || in Cli::interactive
+src/cli.rs: replace && with || in Cli::interactive
+src/cli.rs: replace Cli::interactive -> bool with false
 src/delete.rs: replace | with & in open_dir
 src/filter.rs: delete ! in normalize_path
-src/filter.rs: replace + with * in Filters::accepts_mtime
-src/filter.rs: replace + with - in Filters::accepts_mtime
 src/filter.rs: replace Filters::needs_path -> bool with true
-src/filter.rs: replace || with && in Filters::selects_files
 src/format.rs: replace + with * in scale
-src/main.rs: delete ! in Cli::interactive
-src/main.rs: delete ! in Cli::interactive
-src/main.rs: delete ! in analyze
 src/main.rs: delete ! in report_progress
 src/main.rs: delete ! in run
-src/main.rs: replace && with || in Cli::interactive
-src/main.rs: replace && with || in Cli::interactive
-src/main.rs: replace && with || in Cli::interactive
-src/main.rs: replace && with || in Cli::interactive
 src/main.rs: replace + with *
 src/main.rs: replace + with -
 src/main.rs: replace += with *= in report_progress
@@ -24,10 +21,8 @@ src/main.rs: replace += with -= in report_progress
 src/main.rs: replace < with <= in raise_open_file_limit
 src/main.rs: replace < with == in raise_open_file_limit
 src/main.rs: replace < with > in raise_open_file_limit
-src/main.rs: replace Cli::interactive -> bool with false
 src/main.rs: replace raise_open_file_limit with ()
 src/main.rs: replace report_progress with ()
-src/main.rs: replace scan_options -> Options with Default::default()
 src/output.rs: replace > with >= in visit
 src/scan/mod.rs: replace && with || in Walk<'a>::read
 src/scan/mod.rs: replace && with || in Walk<'a>::read
