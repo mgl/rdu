@@ -83,12 +83,7 @@ src/scan/pool.rs: replace || with && in Pool<T>::has_work
 src/scan/pool.rs: replace || with && in Pool<T>::maybe_grow
 src/tree.rs: replace Dir::reserve_files with ()
 src/tree.rs: replace Flag::as_char -> char with Default::default()
-src/tui.rs: delete ! in event_loop
-src/tui.rs: delete ! in event_loop
 src/tui.rs: delete match arm KeyCode::Backspace in Model::confirm_key
-src/tui.rs: delete match arm KeyCode::Backspace in Model::filter_key
-src/tui.rs: delete match arm KeyCode::Char('C') in Model::browse_key
-src/tui.rs: delete match arm KeyCode::Char('m') in Model::browse_key
 src/tui.rs: delete match arm KeyCode::Home | KeyCode::Char('g') in Model::browse_key
 src/tui.rs: delete match arm KeyCode::PageDown in Model::browse_key
 src/tui.rs: delete match arm KeyCode::PageDown in Model::confirm_key
@@ -97,23 +92,13 @@ src/tui.rs: delete match arm KeyCode::PageUp in Model::browse_key
 src/tui.rs: delete match arm KeyCode::PageUp in Model::confirm_key
 src/tui.rs: delete match arm KeyCode::PageUp in Model::on_key
 src/tui.rs: replace && with || in Model::on_key
-src/tui.rs: replace && with || in event_loop
-src/tui.rs: replace && with || in event_loop
 src/tui.rs: replace + with * in Model::browse_key
-src/tui.rs: replace + with * in overlay_scrolled
 src/tui.rs: replace + with - in Model::browse_key
-src/tui.rs: replace / with % in overlay_scrolled
-src/tui.rs: replace / with % in overlay_scrolled
 src/tui.rs: replace < with <= in Model::confirm_key
 src/tui.rs: replace == with != in event_loop
-src/tui.rs: replace == with != in header
-src/tui.rs: replace > with >= in footer
-src/tui.rs: replace Model::set_apparent with ()
 src/tui.rs: replace event_loop -> io::Result<()> with Ok(())
-src/tui.rs: replace leave -> io::Result<()> with Ok(())
 src/tui.rs: replace match guard !key .modifiers .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) with true in Model::filter_key
 src/tui.rs: replace match guard !key.modifiers.contains(KeyModifiers::CONTROL) with true in Model::confirm_key
-src/tui.rs: replace match guard batch.len() > 0 with true in footer
 src/tui.rs: replace match guard key.modifiers.contains(KeyModifiers::CONTROL) with false in Model::browse_key
 src/tui.rs: replace match guard key.modifiers.contains(KeyModifiers::CONTROL) with false in Model::confirm_key
 src/tui.rs: replace match guard key.modifiers.contains(KeyModifiers::CONTROL) with true in Model::browse_key
@@ -121,3 +106,6 @@ src/tui.rs: replace match guard key.modifiers.contains(KeyModifiers::CONTROL) wi
 src/tui.rs: replace run -> io::Result<Flag> with Ok(Default::default())
 src/tui.rs: replace | with & in Model::filter_key
 src/tui.rs: replace || with && in event_loop
+src/tui/view.rs: replace + with * in overlay_scrolled
+src/tui/view.rs: replace / with % in overlay_scrolled
+src/tui/view.rs: replace / with % in overlay_scrolled
