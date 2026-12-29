@@ -7,23 +7,61 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, ResolveFlags, Stat};
+use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, ResolveFlags, Statx, StatxFlags};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What must still be true of an entry for its mark to remain valid.
+///
+/// Filesystems reuse inode numbers quickly, so a file that was deleted and
+/// recreated can keep the device, inode, and type of the original. The birth
+/// time tells them apart and, unlike the change time, survives ordinary writes
+/// and the removal of another hard link.
+#[derive(Clone, Copy)]
 struct Identity {
-    device: u64,
+    device: (u32, u32),
     inode: u64,
     kind: FileType,
+    born: Option<(i64, u32)>,
+    changed: (i64, u32),
+    links: u32,
 }
 
 impl Identity {
-    fn of(stat: &Stat) -> Self {
+    fn of(stat: &Statx) -> Self {
+        let has_birth_time =
+            StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::BTIME);
         Self {
-            device: stat.st_dev,
-            inode: stat.st_ino,
-            kind: FileType::from_raw_mode(stat.st_mode),
+            device: (stat.stx_dev_major, stat.stx_dev_minor),
+            inode: stat.stx_ino,
+            kind: FileType::from_raw_mode(stat.stx_mode.into()),
+            born: has_birth_time.then_some((stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)),
+            changed: (stat.stx_ctime.tv_sec, stat.stx_ctime.tv_nsec),
+            links: stat.stx_nlink,
         }
     }
+
+    /// Whether `current` is still the entry described by `self`.
+    fn matches(&self, current: &Self) -> bool {
+        if (self.device, self.inode, self.kind, self.born)
+            != (current.device, current.inode, current.kind, current.born)
+        {
+            return false;
+        }
+        // Without a birth time, fall back to the change time. It is meaningless
+        // for directories and hard links, which this batch may itself modify.
+        self.born.is_some()
+            || self.kind == FileType::Directory
+            || self.links > 1
+            || self.changed == current.changed
+    }
+}
+
+fn stat(dirfd: impl AsFd, path: impl rustix::path::Arg, flags: AtFlags) -> io::Result<Statx> {
+    let mask = StatxFlags::BASIC_STATS | StatxFlags::BTIME;
+    Ok(fs::statx(dirfd, path, flags, mask)?)
+}
+
+fn stat_fd(fd: impl AsFd) -> io::Result<Statx> {
+    stat(fd, "", AtFlags::EMPTY_PATH)
 }
 
 struct Pending {
@@ -35,7 +73,7 @@ pub struct Batch {
     root: PathBuf,
     source: PathBuf,
     dirfd: OwnedFd,
-    device: u64,
+    device: (u32, u32),
     entries: BTreeMap<PathBuf, Pending>,
     usage: i64,
 }
@@ -50,7 +88,7 @@ impl Batch {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
-        let device = fs::fstat(&dirfd)?.st_dev;
+        let device = Identity::of(&stat_fd(&dirfd)?).device;
         Ok(Self {
             root,
             source,
@@ -98,12 +136,12 @@ impl Batch {
             ));
         }
         let (parent, name) = self.parent(path)?;
-        let stat = fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let stat = stat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let identity = Identity::of(&stat);
         let usage = if identity.kind == FileType::Symlink {
-            stat.st_blocks
-                .checked_mul(512)
-                .filter(|usage| *usage >= 0)
+            i64::try_from(stat.stx_blocks)
+                .ok()
+                .and_then(|blocks| blocks.checked_mul(512))
                 .ok_or_else(|| io::Error::other("Invalid symlink block count"))?
         } else {
             usage
@@ -149,8 +187,8 @@ impl Batch {
 
     pub fn validate_root(&self) -> io::Result<()> {
         // A renamed/replaced scan root must not redirect a batch or rescan.
-        let current = fs::statat(fs::CWD, &self.source, AtFlags::empty())?;
-        if Identity::of(&current) != Identity::of(&fs::fstat(&self.dirfd)?) {
+        let current = stat(fs::CWD, &self.source, AtFlags::empty())?;
+        if !Identity::of(&stat_fd(&self.dirfd)?).matches(&Identity::of(&current)) {
             return Err(io::Error::other(
                 "The scan root changed; deletion is disabled",
             ));
@@ -198,7 +236,7 @@ impl Batch {
             .components()
         {
             parent = open_dir(parent.as_fd(), component.as_os_str())?;
-            if fs::fstat(&parent)?.st_dev != self.device {
+            if Identity::of(&stat_fd(&parent)?).device != self.device {
                 return Err(io::Error::other("Refusing to delete across filesystems"));
             }
         }
@@ -234,7 +272,7 @@ fn remove_entry(
     parent: BorrowedFd<'_>,
     name: &OsStr,
     expected: Identity,
-    device: u64,
+    device: (u32, u32),
 ) -> io::Result<()> {
     verify_entry(parent, name, expected, device)?;
     if expected.kind != FileType::Directory {
@@ -250,7 +288,7 @@ fn remove_entry(
     impl Directory {
         fn open(parent: BorrowedFd<'_>, name: &OsStr, expected: Identity) -> io::Result<Self> {
             let dirfd = open_dir(parent, name)?;
-            if Identity::of(&fs::fstat(&dirfd)?) != expected {
+            if !expected.matches(&Identity::of(&stat_fd(&dirfd)?)) {
                 return Err(io::Error::other("Directory changed before deletion"));
             }
             Ok(Self {
@@ -272,8 +310,7 @@ fn remove_entry(
             }
             let name = OsStr::from_bytes(name.to_bytes());
             let parent = directory.entries.fd()?;
-            let stat = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            let identity = Identity::of(&stat);
+            let identity = Identity::of(&stat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?);
             verify_entry(parent, name, identity, device)?;
             if identity.kind == FileType::Directory {
                 let child = Directory::open(parent, name, identity)?;
@@ -298,10 +335,10 @@ fn verify_entry(
     parent: BorrowedFd<'_>,
     name: &OsStr,
     expected: Identity,
-    device: u64,
+    device: (u32, u32),
 ) -> io::Result<()> {
-    let current = Identity::of(&fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?);
-    if current != expected {
+    let current = Identity::of(&stat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?);
+    if !expected.matches(&current) {
         return Err(io::Error::other(
             "Entry changed since it was marked; unmark and review it again",
         ));
@@ -401,6 +438,63 @@ mod tests {
             b"replacement"
         );
         assert_eq!(batch.len(), 1);
+    }
+
+    #[test]
+    fn a_recreated_file_is_kept_even_when_its_inode_number_is_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        std_fs::write(&path, "original").unwrap();
+        let mut batch = Batch::new(root.path()).unwrap();
+        batch.toggle(Path::new("file"), 4096).unwrap();
+        // Timestamps advance with the kernel tick.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std_fs::remove_file(&path).unwrap();
+        std_fs::write(&path, "replacement").unwrap();
+        let err = batch.apply().unwrap_err();
+        assert!(err.to_string().contains("changed since"));
+        assert_eq!(std_fs::read(&path).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn growing_files_and_marked_hard_links_can_still_be_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        std_fs::write(root.path().join("a"), "data").unwrap();
+        std_fs::hard_link(root.path().join("a"), root.path().join("b")).unwrap();
+        let mut batch = Batch::new(root.path()).unwrap();
+        batch.toggle(Path::new("a"), 4096).unwrap();
+        batch.toggle(Path::new("b"), 0).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std_fs::write(root.path().join("a"), "more data").unwrap();
+        assert_eq!(batch.apply().unwrap(), 2);
+    }
+
+    #[test]
+    fn identities_fall_back_to_the_change_time_without_a_birth_time() {
+        let root = tempfile::tempdir().unwrap();
+        std_fs::write(root.path().join("file"), "data").unwrap();
+        let file = stat(fs::CWD, root.path().join("file"), AtFlags::empty()).unwrap();
+        let marked = Identity {
+            born: None,
+            ..Identity::of(&file)
+        };
+        let recreated = Identity {
+            changed: (marked.changed.0 + 1, 0),
+            ..marked
+        };
+        assert!(marked.matches(&marked));
+        assert!(!marked.matches(&recreated));
+        // Removing one marked link changes the change time of the others.
+        let linked = Identity { links: 2, ..marked };
+        assert!(linked.matches(&recreated));
+        let directory = Identity {
+            kind: FileType::Directory,
+            ..marked
+        };
+        assert!(directory.matches(&Identity {
+            changed: recreated.changed,
+            ..directory
+        }));
     }
 
     #[test]
