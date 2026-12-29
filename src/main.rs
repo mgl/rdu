@@ -270,7 +270,7 @@ fn run(cli: &Cli) -> Fallible {
     if let Some(destination) = &cli.output_file {
         let attributes = match &cli.output_attrs {
             Some(spec) => report::Attributes::parse(spec)?,
-            None => report::Attributes::default(),
+            None => report::Attributes::ALL,
         };
         if destination == "-" {
             write_report(&tree, &mut out, attributes)?;
@@ -621,12 +621,8 @@ mod tests {
                 Err(io::Error::other("flush failed"))
             }
         }
-        let error = write_report(
-            &tree::Dir::new("root"),
-            FlushError,
-            report::Attributes::default(),
-        )
-        .unwrap_err();
+        let error =
+            write_report(&tree::Dir::new("root"), FlushError, report::Attributes::ALL).unwrap_err();
         assert_eq!(error.to_string(), "flush failed");
     }
 }
