@@ -45,6 +45,7 @@ export default defineConfig({
           label: "Guides",
           items: [
             "guides/browser",
+            "guides/web",
             "guides/deleting",
             "guides/sizes",
             "guides/filters",

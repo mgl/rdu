@@ -237,3 +237,78 @@ fn a_closed_pipe_is_not_an_error() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
 }
+
+/// Sends a request to the web view and returns the whole answer.
+fn request(address: &str, head: &str) -> String {
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    write!(stream, "{head}\r\n\r\n").unwrap();
+    std::io::read_to_string(stream).unwrap()
+}
+
+#[test]
+fn the_web_view_opens_a_browser_and_answers_it() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = fixture();
+    let tools = TempDir::new().unwrap();
+    let browser = tools.path().join("browser");
+    let opened = tools.path().join("opened");
+    // Writes the address, then its own process and process group.
+    let script = format!(
+        "#!/bin/sh\nread -r _ _ _ _ group _ </proc/$$/stat\n\
+         echo \"$1 $$ $group\" >{0}.new\nmv {0}.new {0}\n",
+        opened.display()
+    );
+    fs::write(&browser, script).unwrap();
+    fs::set_permissions(&browser, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rdu"))
+        .args(["--web", "-a"])
+        .arg(root.path())
+        .env("BROWSER", &browser)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let url = line.trim().rsplit(' ').next().unwrap().to_owned();
+    let (host, path) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split_once('/'))
+        .unwrap();
+    let address = host.replace("localhost", "127.0.0.1");
+
+    // A silent connection must not hold up the others.
+    let silent = std::net::TcpStream::connect(&address).unwrap();
+    let page = request(&address, &format!("GET /{path} HTTP/1.1\r\nHost: {host}"));
+    let view = request(
+        &address,
+        &format!("GET /{path}view HTTP/1.1\r\nHost: {host}"),
+    );
+    let stranger = request(&address, &format!("GET /view HTTP/1.1\r\nHost: {host}"));
+    let malformed = request(&address, "hello");
+    drop(silent);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !opened.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert!(page.starts_with("HTTP/1.1 200") && page.contains("<!doctype html>"));
+    assert!(
+        view.contains("\"big.rs\"") && view.contains("\"apparent\":true"),
+        "{view}"
+    );
+    assert!(stranger.starts_with("HTTP/1.1 403"), "{stranger}");
+    assert!(malformed.starts_with("HTTP/1.1 400"), "{malformed}");
+    let opened = fs::read_to_string(opened).unwrap();
+    let [address, process, group] = opened.split_whitespace().collect::<Vec<_>>()[..] else {
+        panic!("{opened}");
+    };
+    assert_eq!(address, url);
+    assert_eq!(process, group, "Ctrl-C would stop the browser too");
+}

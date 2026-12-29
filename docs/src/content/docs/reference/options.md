@@ -24,27 +24,31 @@ Show apparent size instead of disk usage.
 
 Show the number of items in each directory.
 
+Cannot be combined with `--web`.
+
 ## `-s, --summarize`
 
 Print only the total for the given path.
 
-Cannot be combined with `--top` or `--depth`.
+Cannot be combined with `--top` or `--depth` or `--web`.
 
 ## `-t, --top <N>`
 
 Show only the largest N files anywhere in the tree.
 
-Cannot be combined with `--summarize` or `--depth`.
+Cannot be combined with `--summarize` or `--depth` or `--web`.
 
 ## `--depth <N>`
 
 Show the directory structure down to this depth.
 
-Cannot be combined with `--summarize` or `--top`.
+Cannot be combined with `--summarize` or `--top` or `--web`.
 
 ## `--reverse-sort`
 
 List smallest first.
+
+Cannot be combined with `--web`.
 
 ## `-c, --no-color`
 
@@ -60,13 +64,13 @@ Cannot be combined with `--no-prefix`.
 
 Print raw byte counts with no unit.
 
-Cannot be combined with `--si` or `--show-in-kib`.
+Cannot be combined with `--si` or `--show-in-kib` or `--web`.
 
 ## `-k, --show-in-kib`
 
 Report every size in KiB (or kB with `--si`).
 
-Cannot be combined with `--no-prefix`.
+Cannot be combined with `--no-prefix` or `--web`.
 
 ## `-p, --no-progress`
 
@@ -130,6 +134,8 @@ Count only files at least this old, e.g. 30d, 1w.
 
 Write the analysis to a JSON file, or to stdout with `-`.
 
+Cannot be combined with `--web`.
+
 ## `--output-attrs <ATTRS>`
 
 Export only these attributes: name, asize, dsize, items, mtime, notreg.
@@ -153,6 +159,16 @@ Cannot be combined with `--max-cores`.
 ## `-n, --non-interactive`
 
 Print to stdout instead of opening the browser.
+
+Cannot be combined with `--web`.
+
+## `-w, --web`
+
+Show the result as a map in a web browser, on this machine only.
+
+The page is read-only, and works until you press Ctrl-C.
+
+Cannot be combined with `--show-item-count` or `--summarize` or `--top` or `--depth` or `--reverse-sort` or `--no-prefix` or `--show-in-kib` or `--output-file` or `--non-interactive`.
 
 ## `-h, --help`
 

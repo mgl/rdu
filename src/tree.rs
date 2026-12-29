@@ -88,13 +88,18 @@ impl Stats {
         if apparent { self.size } else { self.usage }
     }
 
-    /// Disk usage charged to this item, which a repeated hard link has not.
-    pub fn charged_usage(&self) -> i64 {
+    /// Size charged to this item, which a repeated hard link has not.
+    pub fn charged_size(&self, apparent: bool) -> i64 {
         if self.flag == Flag::HardLink {
             0
         } else {
-            self.usage
+            self.shown_size(apparent)
         }
+    }
+
+    /// Disk usage charged to this item.
+    pub fn charged_usage(&self) -> i64 {
+        self.charged_size(false)
     }
 
     /// Adds a finished child to these totals.

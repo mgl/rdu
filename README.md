@@ -18,6 +18,7 @@ interactive terminal browser and output made for scripts.
 
 - **Fast.** Directories are scanned in parallel, with several workers per core.
 - **Interactive.** Browse, sort and filter by name without leaving the terminal.
+- **Visual.** `--web` draws the whole directory as a map in your web browser.
 - **Careful with your files.** Mark what you want to delete, review the full paths,
   then type `DELETE` to confirm.
 - **Accurate.** Sizes are allocated blocks, as in `du`, and hard links count once.
@@ -49,6 +50,7 @@ gives the fingerprint of the signing key.
 
 ```sh
 rdu ~                          # browse a directory
+rdu --web ~                    # see it as a map in a web browser
 rdu -n --top 20 ~              # print the 20 largest files
 rdu -n --depth 2 /var          # print directory totals, two levels deep
 rdu -i target,node_modules .   # skip some directories

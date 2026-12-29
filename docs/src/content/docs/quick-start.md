@@ -15,6 +15,17 @@ path, rdu scans the current directory.
 
 [All the keys](/rdu/guides/browser/)
 
+## See everything at once
+
+```sh
+rdu --web ~
+```
+
+This opens a map of the directory in your web browser, where every file is as large
+as the space it takes.
+
+[The web view](/rdu/guides/web/)
+
 ## Print
 
 rdu prints text instead of opening the browser when its output is piped or

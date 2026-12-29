@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rdu</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <button id="up" title="Parent folder (Backspace)" aria-label="Parent folder">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>
+  </button>
+  <nav id="path" aria-label="Current folder"></nav>
+  <p id="total"></p>
+</header>
+<section id="kinds" aria-label="File types"></section>
+<p id="warning" role="alert" hidden></p>
+<main>
+  <div id="map" role="img" aria-label="Treemap of this folder. The list shows the same entries."></div>
+  <aside>
+    <div class="switch" role="group" aria-label="List">
+      <button id="show-folder">This folder</button>
+      <button id="show-largest">Largest files</button>
+    </div>
+    <ul id="list"></ul>
+    <div id="detail" hidden>
+      <b></b>
+      <p></p>
+      <code></code>
+      <button id="copy">Copy path</button>
+    </div>
+  </aside>
+</main>
+<footer>
+  <span id="hint"><kbd>↑</kbd> <kbd>↓</kbd> move <kbd>→</kbd> open <kbd>←</kbd> back</span>
+  <div class="switch" role="group" aria-label="Sizes">
+    <button id="show-usage" title="Space allocated on disk, as in du">Disk usage</button>
+    <button id="show-apparent" title="Length of the files">Apparent size</button>
+  </div>
+</footer>
+<div id="tip" hidden><b></b><span></span><small></small></div>
+<script src="app.js"></script>
+</body>
+</html>
