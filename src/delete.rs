@@ -457,6 +457,14 @@ mod tests {
     }
 
     #[test]
+    fn identities_use_the_birth_time_wherever_the_filesystem_records_it() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let recorded = std_fs::metadata(file.path()).unwrap().created().is_ok();
+        let identity = Identity::of(&stat_fd(file.as_file()).unwrap());
+        assert_eq!(identity.born.is_some(), recorded);
+    }
+
+    #[test]
     fn growing_files_and_marked_hard_links_can_still_be_deleted() {
         let root = tempfile::tempdir().unwrap();
         std_fs::write(root.path().join("a"), "data").unwrap();
