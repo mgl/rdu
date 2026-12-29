@@ -212,11 +212,7 @@ impl Batch {
                     break;
                 };
                 if components.peek().is_none() {
-                    pending.usage = if entry.stats.flag == crate::tree::Flag::HardLink {
-                        0
-                    } else {
-                        entry.stats.usage
-                    };
+                    pending.usage = entry.stats.charged_usage();
                 } else if let Some(child) = entry.dir {
                     dir = child;
                 } else {

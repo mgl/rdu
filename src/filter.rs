@@ -2,11 +2,13 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fmt::Display;
+use std::ops::RangeInclusive;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-use jiff::civil::Date;
-use jiff::{Timestamp, ZonedDateTime};
+use jiff::civil::{Date, Time};
+use jiff::{SignedDuration, Span, Timestamp, ZonedDateTime};
 use regex::Regex;
 
 /// Which file extensions are counted.
@@ -30,128 +32,62 @@ impl TypeFilter {
 
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
-/// An inclusive mtime window, in Unix nanoseconds.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct TimeWindow {
-    pub from: Option<i128>,
-    pub to: Option<i128>,
+/// Inclusive modification times, in Unix nanoseconds.
+pub type TimeWindow = RangeInclusive<i128>;
+
+/// Builds a window from the absolute and relative time flags, if there are any.
+pub fn time_window(
+    since: Option<&str>,
+    until: Option<&str>,
+    max_age: Option<&str>,
+    min_age: Option<&str>,
+    now: &ZonedDateTime,
+) -> Result<Option<TimeWindow>, String> {
+    let bounds = |instant: Option<&str>, time, age: Option<&str>| {
+        [
+            instant.map(|value| parse_instant(value, time, now)),
+            age.map(|value| Ok(now.timestamp().as_nanosecond() - parse_age(value)?.as_nanos())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Result<Vec<i128>, String>>()
+    };
+    let from = bounds(since, Time::MIN, max_age)?.into_iter().max();
+    let to = bounds(until, Time::MAX, min_age)?.into_iter().min();
+    Ok((from.is_some() || to.is_some())
+        .then(|| from.unwrap_or(i128::MIN)..=to.unwrap_or(i128::MAX)))
 }
 
-impl TimeWindow {
-    fn accepts_nanosecond(&self, mtime: i128) -> bool {
-        self.from.is_none_or(|from| mtime >= from) && self.to.is_none_or(|to| mtime <= to)
-    }
-
-    /// Builds a window from the absolute and relative time flags.
-    pub fn parse(
-        since: Option<&str>,
-        until: Option<&str>,
-        max_age: Option<&str>,
-        min_age: Option<&str>,
-        now: &ZonedDateTime,
-    ) -> Result<Self, String> {
-        let mut window = Self::default();
-
-        if let Some(since) = since {
-            window.from = Some(parse_instant(since, now, DayEdge::Start)?);
-        }
-        if let Some(until) = until {
-            window.to = Some(parse_instant(until, now, DayEdge::End)?);
-        }
-        if let Some(max_age) = max_age {
-            let bound = now.timestamp().as_nanosecond()
-                - i128::from(parse_duration(max_age)?) * NANOS_PER_SECOND;
-            window.from = Some(window.from.map_or(bound, |from| from.max(bound)));
-        }
-        if let Some(min_age) = min_age {
-            let bound = now.timestamp().as_nanosecond()
-                - i128::from(parse_duration(min_age)?) * NANOS_PER_SECOND;
-            window.to = Some(window.to.map_or(bound, |to| to.min(bound)));
-        }
-        Ok(window)
-    }
-}
-
-enum DayEdge {
-    Start,
-    End,
-}
-
-/// Parses an RFC 3339 timestamp or a local calendar date.
-fn parse_instant(value: &str, now: &ZonedDateTime, edge: DayEdge) -> Result<i128, String> {
+/// Parses an RFC 3339 timestamp, or a local date taken at `time`.
+fn parse_instant(value: &str, time: Time, now: &ZonedDateTime) -> Result<i128, String> {
     if let Ok(timestamp) = value.parse::<Timestamp>() {
         return Ok(timestamp.as_nanosecond());
     }
-
     let date: Date = value
         .parse()
         .map_err(|_| format!("`{value}` is neither an RFC 3339 timestamp nor a YYYY-MM-DD date"))?;
-    let civil = match edge {
-        DayEdge::Start => date.at(0, 0, 0, 0),
-        DayEdge::End => date.at(23, 59, 59, 999_999_999),
-    };
-    civil
+    date.to_datetime(time)
         .to_zoned_datetime(now.time_zone().clone())
         .map(|zoned| zoned.timestamp().as_nanosecond())
         .map_err(|err| format!("`{value}` has no valid local time: {err}"))
 }
 
-/// Parses compact durations such as `7d`, `2h30m`, and `1y2mo`.
-pub fn parse_duration(input: &str) -> Result<i64, String> {
-    const YEAR: i64 = 365 * 24 * 3600;
-    const MONTH: i64 = 30 * 24 * 3600;
-
-    let mut total = 0i64;
-    let mut digits = String::new();
-    let mut unit = String::new();
-    let mut saw_unit = false;
-
-    let mut flush = |digits: &mut String, unit: &mut String| -> Result<(), String> {
-        if digits.is_empty() {
-            return Err(format!("`{input}` is missing a number before `{unit}`"));
-        }
-        let count: i64 = digits
-            .parse()
-            .map_err(|_| format!("`{digits}` in `{input}` is not a whole number"))?;
-        let seconds = match unit.as_str() {
-            "y" => YEAR,
-            "mo" => MONTH,
-            "w" => 7 * 24 * 3600,
-            "d" => 24 * 3600,
-            "h" => 3600,
-            "m" => 60,
-            "s" => 1,
-            "" => return Err(format!("`{input}` is missing a unit after `{digits}`")),
-            other => return Err(format!("`{other}` in `{input}` is not a known unit")),
-        };
-        let amount = count
-            .checked_mul(seconds)
-            .ok_or_else(|| format!("`{input}` is too large"))?;
-        total = total
-            .checked_add(amount)
-            .ok_or_else(|| format!("`{input}` is too large"))?;
-        digits.clear();
-        unit.clear();
-        Ok(())
-    };
-
-    for ch in input.trim().chars() {
-        if ch.is_ascii_digit() {
-            if !unit.is_empty() {
-                flush(&mut digits, &mut unit)?;
-            }
-            digits.push(ch);
-        } else {
-            saw_unit = true;
-            unit.push(ch);
-        }
+/// Parses durations such as `7d`, `2h30m`, and `1y2mo`. A year is 365 days and a
+/// month is 30 days.
+fn parse_age(value: &str) -> Result<SignedDuration, String> {
+    let invalid = |reason: &dyn Display| format!("`{value}` is not a valid duration: {reason}");
+    let span: Span = value.trim().parse().map_err(|err| invalid(&err))?;
+    if span.is_negative() {
+        return Err(invalid(&"it is negative"));
     }
-    if !saw_unit {
-        return Err(format!("`{input}` is missing a unit"));
-    }
-    flush(&mut digits, &mut unit)?;
-
-    Ok(total)
+    let days = i64::from(span.get_years()) * 365
+        + i64::from(span.get_months()) * 30
+        + i64::from(span.get_weeks()) * 7
+        + i64::from(span.get_days());
+    let time = span.years(0).months(0).weeks(0).days(0);
+    SignedDuration::try_from(time)
+        .map(|time| time + SignedDuration::from_hours(days * 24))
+        .map_err(|err| invalid(&err))
 }
 
 /// Splits a comma-separated list of regular expressions.
@@ -193,24 +129,15 @@ pub struct Filters {
     ignored_pattern: Option<Regex>,
     ignore_hidden: bool,
     types: Option<TypeFilter>,
-    time: TimeWindow,
+    time: Option<TimeWindow>,
 }
 
 impl Filters {
     /// Registers directories to skip.
-    pub fn ignore_paths<I, S>(&mut self, root: &Path, paths: I) -> &mut Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<Path>,
-    {
+    pub fn ignore_paths(&mut self, root: &Path, paths: &[PathBuf]) -> &mut Self {
         for path in paths {
-            let path = path.as_ref();
-            let resolved = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                root.join(path)
-            };
-            if let Ok(absolute) = std::path::absolute(resolved) {
+            // An absolute path replaces the root.
+            if let Ok(absolute) = std::path::absolute(root.join(path)) {
                 self.ignored_paths.insert(normalize_path(&absolute));
             }
         }
@@ -218,19 +145,11 @@ impl Filters {
     }
 
     /// Skips directories whose full path matches any of these patterns.
-    pub fn ignore_patterns<I, S>(&mut self, patterns: I) -> Result<&mut Self, String>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let alternatives: Vec<String> = patterns
-            .into_iter()
-            .map(|p| format!("({})", p.as_ref()))
-            .collect();
-        if alternatives.is_empty() {
+    pub fn ignore_patterns(&mut self, patterns: &[String]) -> Result<&mut Self, String> {
+        if patterns.is_empty() {
             return Ok(self);
         }
-
+        let alternatives: Vec<String> = patterns.iter().map(|p| format!("({p})")).collect();
         let combined = format!("^(?:{})$", alternatives.join("|"));
         self.ignored_pattern =
             Some(Regex::new(&combined).map_err(|err| format!("invalid ignore pattern: {err}"))?);
@@ -247,7 +166,7 @@ impl Filters {
         self
     }
 
-    pub fn time(&mut self, window: TimeWindow) -> &mut Self {
+    pub fn time(&mut self, window: Option<TimeWindow>) -> &mut Self {
         self.time = window;
         self
     }
@@ -258,7 +177,7 @@ impl Filters {
 
     /// Whether files are filtered individually, by type or by time.
     pub(crate) fn selects_files(&self) -> bool {
-        self.types.is_some() || self.time.from.is_some() || self.time.to.is_some()
+        self.types.is_some() || self.time.is_some()
     }
 
     pub fn skip_dir(&self, name: &OsStr, path: &Path) -> bool {
@@ -281,11 +200,9 @@ impl Filters {
     }
 
     pub fn accepts_mtime(&self, seconds: i64, nanoseconds: i64) -> bool {
-        if self.time.from.is_none() && self.time.to.is_none() {
-            return true;
-        }
-        self.time
-            .accepts_nanosecond(i128::from(seconds) * NANOS_PER_SECOND + i128::from(nanoseconds))
+        self.time.as_ref().is_none_or(|window| {
+            window.contains(&(i128::from(seconds) * NANOS_PER_SECOND + i128::from(nanoseconds)))
+        })
     }
 }
 
@@ -337,72 +254,87 @@ mod tests {
     }
 
     #[test]
-    fn durations_accept_compound_and_reject_nonsense() {
-        assert_eq!(parse_duration("30s").unwrap(), 30);
-        assert_eq!(parse_duration("5m").unwrap(), 300);
-        assert_eq!(parse_duration("2h30m").unwrap(), 2 * 3600 + 1800);
-        assert_eq!(parse_duration("7d").unwrap(), 7 * 86400);
-        assert_eq!(parse_duration("1w").unwrap(), 7 * 86400);
-        assert_eq!(parse_duration("1mo").unwrap(), 30 * 86400);
-        assert_eq!(
-            parse_duration("1y2mo").unwrap(),
-            365 * 86400 + 2 * 30 * 86400
-        );
+    fn ages_accept_compound_and_reject_nonsense() {
+        for (value, seconds) in [
+            ("30s", 30),
+            ("5m", 300),
+            ("2h30m", 2 * 3600 + 1800),
+            ("1.5h", 5400),
+            (" 7d ", 7 * 86400),
+            ("1w", 7 * 86400),
+            ("1mo", 30 * 86400),
+            ("1y2mo", (365 + 2 * 30) * 86400),
+            ("1w1d1h", 8 * 86400 + 3600),
+        ] {
+            let expected = SignedDuration::from_secs(seconds);
+            assert_eq!(parse_age(value), Ok(expected), "{value}");
+        }
+        for value in ["7", "d", "7x", "", "-7d", "7d ago", "9223372036854775807m"] {
+            assert!(parse_age(value).is_err(), "{value}");
+        }
+    }
 
-        assert!(parse_duration("7").is_err(), "a bare number has no unit");
-        assert!(parse_duration("d").is_err(), "a bare unit has no number");
-        assert!(parse_duration("7x").is_err(), "x is not a unit");
-        assert!(parse_duration("").is_err());
-        assert!(
-            parse_duration("9223372036854775807m").is_err(),
-            "duration components must not overflow"
-        );
+    fn noon() -> ZonedDateTime {
+        "2026-08-21T12:00:00+00:00[UTC]".parse().unwrap()
     }
 
     #[test]
-    fn time_window_bounds_combine_absolute_and_relative_flags() {
-        let now: ZonedDateTime = "2026-08-21T12:00:00+00:00[UTC]".parse().unwrap();
-        let epoch_now = now.timestamp().as_nanosecond();
-        let day = 86_400i128 * NANOS_PER_SECOND;
+    fn time_windows_combine_absolute_and_relative_flags() {
+        let now = noon().timestamp().as_nanosecond();
+        let hour = 3600 * NANOS_PER_SECOND;
+        let day = 24 * hour;
+        let window = |since, until, max_age, min_age| {
+            time_window(since, until, max_age, min_age, &noon()).unwrap()
+        };
 
-        let window = TimeWindow::parse(None, None, Some("7d"), None, &now).unwrap();
-        assert_eq!(window.from, Some(epoch_now - 7 * day));
-        assert!(
-            window.accepts_nanosecond(epoch_now - day),
-            "a day old is within 7d"
-        );
-        assert!(!window.accepts_nanosecond(epoch_now - 8 * day));
-
-        let window = TimeWindow::parse(None, None, None, Some("30d"), &now).unwrap();
-        assert_eq!(window.to, Some(epoch_now - 30 * day));
-        assert!(
-            window.accepts_nanosecond(epoch_now - 31 * day),
-            "31 days is over 30"
-        );
-        assert!(!window.accepts_nanosecond(epoch_now));
-
-        let window = TimeWindow::parse(None, Some("2026-08-21"), None, None, &now).unwrap();
-        assert!(window.accepts_nanosecond(epoch_now + 11 * 3_600i128 * NANOS_PER_SECOND));
-        assert!(!window.accepts_nanosecond(epoch_now + 13 * 3_600i128 * NANOS_PER_SECOND));
-
-        assert!(TimeWindow::parse(Some("nope"), None, None, None, &now).is_err());
+        assert_eq!(window(None, None, None, None), None);
+        for (window, expected) in [
+            (
+                window(None, None, Some("7d"), None),
+                now - 7 * day..=i128::MAX,
+            ),
+            (
+                window(None, None, None, Some("30d")),
+                i128::MIN..=now - 30 * day,
+            ),
+            (
+                window(Some("2026-08-20"), Some("2026-08-21"), None, None),
+                now - 36 * hour..=now + 12 * hour - 1,
+            ),
+            // The narrower of two bounds applies.
+            (
+                window(
+                    Some("2026-08-20"),
+                    Some("2026-08-21"),
+                    Some("1d"),
+                    Some("1h"),
+                ),
+                now - day..=now - hour,
+            ),
+            (
+                window(
+                    Some("2026-08-20"),
+                    Some("2026-08-19"),
+                    Some("9d"),
+                    Some("0s"),
+                ),
+                now - 36 * hour..=now - 36 * hour - 1,
+            ),
+        ] {
+            assert_eq!(window, Some(expected));
+        }
+        assert!(time_window(Some("nope"), None, None, None, &noon()).is_err());
     }
 
     #[test]
-    fn absolute_time_filters_keep_subsecond_precision() {
-        let now: ZonedDateTime = "2026-08-21T12:00:00+00:00[UTC]".parse().unwrap();
-        let window = TimeWindow::parse(
-            Some("2026-08-21T12:00:00.750000000Z"),
-            None,
-            None,
-            None,
-            &now,
-        )
-        .unwrap();
-        let second = now.timestamp().as_nanosecond();
+    fn time_filters_keep_subsecond_precision() {
+        let since = Some("2026-08-21T12:00:00.75Z");
+        let mut filters = Filters::default();
+        filters.time(time_window(since, None, None, None, &noon()).unwrap());
+        let second = noon().timestamp().as_second();
 
-        assert!(!window.accepts_nanosecond(second + 500_000_000));
-        assert!(window.accepts_nanosecond(second + 750_000_000));
+        assert!(!filters.accepts_mtime(second, 500_000_000));
+        assert!(filters.accepts_mtime(second, 750_000_000));
     }
 
     #[test]
@@ -423,8 +355,8 @@ mod tests {
         let mut filters = Filters::default();
         filters
             .ignore_hidden(true)
-            .ignore_paths(Path::new("/home/me"), ["/proc", "/sys"])
-            .ignore_patterns([r".*/node_modules"])
+            .ignore_paths(Path::new("/home/me"), &["/proc".into(), "/sys".into()])
+            .ignore_patterns(&[r".*/node_modules".into()])
             .unwrap();
 
         assert!(filters.skip_dir(OsStr::new(".git"), Path::new("/home/me/.git")));
@@ -439,7 +371,7 @@ mod tests {
     #[test]
     fn relative_ignored_paths_are_resolved_from_the_scan_root() {
         let mut filters = Filters::default();
-        filters.ignore_paths(Path::new("/srv/app"), ["./tmp/../tmp"]);
+        filters.ignore_paths(Path::new("/srv/app"), &["./tmp/../tmp".into()]);
 
         assert!(filters.skip_dir(OsStr::new("tmp"), Path::new("/srv/app/tmp")));
         assert!(filters.skip_dir(OsStr::new("tmp"), Path::new("/srv/app/../app/tmp")));
