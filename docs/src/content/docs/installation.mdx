@@ -1,0 +1,114 @@
+---
+title: Installation
+description: Install rdu from the APT or DNF repository, a static binary, a container image or source.
+---
+
+import { Tabs, TabItem } from "@astrojs/starlight/components";
+
+rdu runs on x86-64 and ARM64 Linux. The packages and archives contain a static
+binary, so they work on both glibc and musl distributions.
+
+## Packages
+
+The APT and DNF repositories deliver new versions with your system updates.
+
+<Tabs>
+<TabItem label="Debian, Ubuntu, Mint">
+
+```sh
+sudo install -d -m 755 /etc/apt/keyrings
+curl -fsSL https://mgl.github.io/rdu/rdu.asc |
+  sudo tee /etc/apt/keyrings/rdu.asc >/dev/null
+sudo chmod 644 /etc/apt/keyrings/rdu.asc
+echo "deb [signed-by=/etc/apt/keyrings/rdu.asc] https://mgl.github.io/rdu/apt stable main" |
+  sudo tee /etc/apt/sources.list.d/rdu.list >/dev/null
+sudo apt update
+sudo apt install rdu
+```
+
+APT verifies the signed repository metadata.
+
+</TabItem>
+<TabItem label="Fedora, Rocky, AlmaLinux">
+
+```sh
+sudo tee /etc/yum.repos.d/rdu.repo >/dev/null <<'EOF'
+[rdu]
+name=rdu
+baseurl=https://mgl.github.io/rdu/rpm
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://mgl.github.io/rdu/rdu.asc
+EOF
+sudo dnf install rdu
+```
+
+DNF verifies both the metadata and the package signatures.
+
+</TabItem>
+</Tabs>
+
+### Check the signing key
+
+Compare the fingerprint before you add either repository:
+
+```sh
+curl -fsSL https://mgl.github.io/rdu/rdu.asc |
+  gpg --show-keys --with-fingerprint
+```
+
+```text
+6EA8 839A 32AB 3FD2 14A1 503E 5499 C701 15C9 2C2E
+```
+
+## Static binary
+
+Download and verify an archive from the
+[latest release](https://github.com/mgl/rdu/releases/latest):
+
+```sh
+# Use aarch64-unknown-linux-musl on ARM64.
+target=x86_64-unknown-linux-musl
+base=https://github.com/mgl/rdu/releases/latest/download
+curl -fLO "$base/rdu-$target.tar.gz"
+curl -fLO "$base/SHA256SUMS"
+grep "  rdu-$target.tar.gz$" SHA256SUMS | sha256sum --check --strict -
+tar -xzf "rdu-$target.tar.gz" rdu
+install -Dm755 rdu "$HOME/.local/bin/rdu"
+```
+
+Add `$HOME/.local/bin` to `PATH` if needed.
+
+## Container
+
+`ghcr.io/mgl/rdu` is built from `scratch` for x86-64 and ARM64. Use `latest`, or
+a version tag such as `0.1.4`. Mount what you want to scan at `/data`:
+
+```sh
+docker run --rm -it --read-only --network none --cap-drop ALL \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD:/data:ro" ghcr.io/mgl/rdu:latest
+```
+
+The read-only mount prevents rdu from deleting files on the host.
+
+For text output, omit `-it` and pass options after the image:
+
+```sh
+docker run --rm --read-only --network none --cap-drop ALL \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD:/data:ro" ghcr.io/mgl/rdu:latest -n -s /data
+```
+
+Podman works too. On SELinux systems, `:ro,Z` grants access by relabeling the
+mounted directory, so do not use it on system directories. To save a
+[JSON report](/rdu/guides/reports/), mount a writable directory for it.
+
+## From source
+
+Building needs Rust 1.101.0 or newer.
+
+```sh
+cargo install --git https://github.com/mgl/rdu.git
+```

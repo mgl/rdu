@@ -25,3 +25,8 @@ rustc-ice-*.txt
 
 test-data/
 bench-data/
+
+# Documentation site
+docs/.astro/
+docs/dist/
+docs/node_modules/
