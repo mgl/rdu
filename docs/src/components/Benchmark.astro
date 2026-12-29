@@ -37,12 +37,14 @@ const charts = section.fixtures.map(({ name, entries, ms, stddev = {} }) => {
       return {
         tool,
         time: format(time),
-        deviation: deviation === undefined ? undefined : `± ${format(deviation, false)}`,
+        deviation: deviation === undefined ? "" : `± ${format(deviation, false)}`,
         ratio: tool === "rdu" ? "" : `${(time / ms.rdu).toFixed(1)}×`,
         width: `${(time / slowest) * 100}%`,
       };
     });
-  return { name, entries: entries.toLocaleString("en-US"), rows };
+  // Every row reserves the same space, or the bars would differ in scale.
+  const deviations = rows.some(({ deviation }) => deviation);
+  return { name, deviations, entries: entries.toLocaleString("en-US"), rows };
 });
 ---
 
@@ -53,7 +55,7 @@ const charts = section.fixtures.map(({ name, entries, ms, stddev = {} }) => {
   {versions.length > 0 && ` Versions: ${versions.map((version) => version.join(" ")).join(", ")}.`}
 </p>
 {
-  charts.map(({ name, entries, rows }) => (
+  charts.map(({ name, deviations, entries, rows }) => (
     <table class="benchmark not-content">
       <caption>
         <strong>{name}</strong> {entries} entries
@@ -75,7 +77,7 @@ const charts = section.fixtures.map(({ name, entries, ms, stddev = {} }) => {
                   <span class="bar" style={{ width }} />
                 </span>
                 <span class="value">{time}</span>
-                {deviation && <span class="deviation">{deviation}</span>}
+                {deviations && <span class="deviation">{deviation}</span>}
               </div>
             </td>
             <td class="ratio">{ratio}</td>
