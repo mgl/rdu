@@ -29,13 +29,6 @@ src/main.rs: replace raise_open_file_limit with ()
 src/main.rs: replace report_progress with ()
 src/main.rs: replace scan_options -> Options with Default::default()
 src/output.rs: replace > with >= in visit
-src/report.rs: delete match arm Flag::Unreadable in write_dir
-src/report.rs: delete match arm b'\\' in <impl Read for DepthLimited<R>>::read
-src/report.rs: replace != with == in write_dir
-src/report.rs: replace != with == in write_dir
-src/report.rs: replace && with || in write_dir
-src/report.rs: replace > with == in <impl Read for DepthLimited<R>>::read
-src/report.rs: replace > with >= in <impl Read for DepthLimited<R>>::read
 src/scan/mod.rs: replace && with || in Walk<'a>::read
 src/scan/mod.rs: replace && with || in Walk<'a>::read
 src/scan/mod.rs: replace && with || in run

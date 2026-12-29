@@ -1,17 +1,19 @@
 //! JSON export and import for scanned trees.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path};
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 use crate::tree::{Dir, Flag, MAX_DEPTH, Stats};
 
 /// Optional fields emitted by an export.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Attributes {
     pub apparent_size: bool,
     pub disk_size: bool,
@@ -20,28 +22,18 @@ pub struct Attributes {
     pub not_regular: bool,
 }
 
-impl Default for Attributes {
-    fn default() -> Self {
-        Self {
-            apparent_size: true,
-            disk_size: true,
-            items: true,
-            mtime: true,
-            not_regular: true,
-        }
-    }
-}
-
 impl Attributes {
+    pub const ALL: Self = Self {
+        apparent_size: true,
+        disk_size: true,
+        items: true,
+        mtime: true,
+        not_regular: true,
+    };
+
     /// Parses a `--output-attrs` list.
     pub fn parse(spec: &str) -> Result<Self, String> {
-        let mut attributes = Self {
-            apparent_size: false,
-            disk_size: false,
-            items: false,
-            mtime: false,
-            not_regular: false,
-        };
+        let mut attributes = Self::default();
         for field in spec.split(',').map(str::trim).filter(|f| !f.is_empty()) {
             match field {
                 "name" => {}
@@ -78,57 +70,65 @@ pub fn export<W: Write>(
 }
 
 fn write_dir<W: Write>(dir: &Dir, writer: &mut W, attributes: Attributes) -> io::Result<()> {
-    write!(writer, "[{{\"name\":")?;
-    write_name(writer, &dir.name)?;
-
-    if attributes.apparent_size {
-        write!(writer, ",\"asize\":{}", dir.stats.size)?;
-    }
-    if attributes.disk_size {
-        write!(writer, ",\"dsize\":{}", dir.stats.usage)?;
-    }
-    if attributes.items {
-        write!(writer, ",\"items\":{}", dir.stats.items)?;
-    }
-    if attributes.mtime && dir.stats.mtime != 0 {
-        write!(writer, ",\"mtime\":{}", dir.stats.mtime)?;
-    }
-    match dir.stats.flag {
-        Flag::Unreadable => write!(writer, ",\"read_error\":true")?,
-        Flag::ChildUnreadable => write!(writer, ",\"child_read_error\":true")?,
-        Flag::Empty => write!(writer, ",\"empty\":true")?,
-        _ => {}
-    }
-    write!(writer, "}}")?;
-
+    write!(writer, "[")?;
+    write_object(writer, &dir.name, &dir.stats, true, attributes)?;
     for entry in dir.entries() {
         writeln!(writer, ",")?;
         match entry.dir {
             Some(subdir) => write_dir(subdir, writer, attributes)?,
-            None => {
-                write!(writer, "{{\"name\":")?;
-                write_name(writer, entry.fs_name)?;
-                if attributes.apparent_size && entry.stats.size != 0 {
-                    write!(writer, ",\"asize\":{}", entry.stats.size)?;
-                }
-                if attributes.disk_size && entry.stats.usage != 0 {
-                    write!(writer, ",\"dsize\":{}", entry.stats.usage)?;
-                }
-                if attributes.mtime && entry.stats.mtime != 0 {
-                    write!(writer, ",\"mtime\":{}", entry.stats.mtime)?;
-                }
-                if attributes.not_regular && entry.stats.flag == Flag::NotRegular {
-                    write!(writer, ",\"notreg\":true")?;
-                }
-                if entry.stats.flag == Flag::HardLink {
-                    write!(writer, ",\"hlnkc\":true")?;
-                }
-                write!(writer, "}}")?;
-            }
+            None => write_object(writer, entry.fs_name, &entry.stats, false, attributes)?,
+        }
+    }
+    write!(writer, "]")
+}
+
+/// Describes a file, or a directory without its contents.
+fn write_object<W: Write>(
+    writer: &mut W,
+    name: &OsStr,
+    stats: &Stats,
+    is_dir: bool,
+    attributes: Attributes,
+) -> io::Result<()> {
+    write!(writer, "{{\"name\":")?;
+    write_name(writer, name)?;
+
+    let Stats {
+        size,
+        usage,
+        mtime,
+        items,
+        flag,
+    } = *stats;
+    // A file's zeros are left out, since an import assumes them.
+    for (shown, field, value) in [
+        (
+            attributes.apparent_size && (is_dir || size != 0),
+            "asize",
+            size,
+        ),
+        (
+            attributes.disk_size && (is_dir || usage != 0),
+            "dsize",
+            usage,
+        ),
+        (attributes.items && is_dir, "items", items),
+        (attributes.mtime && mtime != 0, "mtime", mtime),
+    ] {
+        if shown {
+            write!(writer, ",\"{field}\":{value}")?;
         }
     }
 
-    write!(writer, "]")
+    let mark = match flag {
+        Flag::Unreadable => "read_error",
+        Flag::ChildUnreadable => "child_read_error",
+        Flag::Empty => "empty",
+        Flag::HardLink => "hlnkc",
+        Flag::NotRegular if attributes.not_regular => "notreg",
+        Flag::NotRegular | Flag::Ok => return write!(writer, "}}"),
+    };
+    write!(writer, ",\"{mark}\":true}}")
 }
 
 fn write_name<W: Write>(writer: &mut W, name: &OsStr) -> io::Result<()> {
@@ -151,250 +151,214 @@ fn write_name<W: Write>(writer: &mut W, name: &OsStr) -> io::Result<()> {
 
 /// Reads a tree back from an exported document.
 pub fn import<R: Read>(reader: R) -> io::Result<Dir> {
-    // The reader enforces a limit suited to directory trees instead.
-    let mut deserializer =
-        serde_json::Deserializer::from_reader(BufReader::new(DepthLimited::new(reader)));
+    let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(reader));
+    // [`Element`] enforces a limit suited to directory trees instead.
     deserializer.disable_recursion_limit();
-    let document = Value::deserialize(&mut deserializer)?;
+    let tree = deserializer.deserialize_seq(Envelope)?;
     deserializer.end()?;
-    let envelope = document
-        .as_array()
-        .filter(|items| items.len() >= 4)
-        .ok_or_else(|| bad_data("expected a four-element report envelope at the top level"))?;
-    let tree = envelope[3]
-        .as_array()
-        .ok_or_else(|| bad_data("the fourth envelope element is not a directory array"))?;
-
-    read_dir(tree, false)
+    Ok(tree)
 }
 
-/// Fails once JSON nesting exceeds what [`MAX_DEPTH`] directories need.
-struct DepthLimited<R> {
-    inner: R,
+/// The top level: two version numbers, a description, and the tree.
+struct Envelope;
+
+impl<'de> Visitor<'de> for Envelope {
+    type Value = Dir;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a four-element report envelope at the top level")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Dir, A::Error> {
+        for index in 0..3 {
+            items
+                .next_element::<IgnoredAny>()?
+                .ok_or_else(|| Error::invalid_length(index, &self))?;
+        }
+        let tree = items
+            .next_element_seed(Element { depth: 0 })?
+            .ok_or_else(|| Error::invalid_length(3, &self))?;
+        while items.next_element::<IgnoredAny>()?.is_some() {}
+        match tree {
+            Node::Dir(dir) => Ok(dir),
+            Node::Object(_) => Err(Error::custom(
+                "the fourth envelope element is not a directory array",
+            )),
+        }
+    }
+}
+
+/// An object of the report, describing a file or the directory that contains it.
+#[derive(Deserialize)]
+struct Object {
+    name: String,
+    /// Exact name, when it is not valid UTF-8.
+    name_bytes: Option<Vec<u8>>,
+    #[serde(default)]
+    asize: i64,
+    #[serde(default)]
+    dsize: i64,
+    #[serde(default)]
+    items: i64,
+    #[serde(default)]
+    mtime: i64,
+    #[serde(default)]
+    notreg: bool,
+    #[serde(default)]
+    hlnkc: bool,
+    #[serde(default)]
+    read_error: bool,
+    #[serde(default)]
+    child_read_error: bool,
+    #[serde(default)]
+    empty: bool,
+}
+
+impl Object {
+    fn file_name(&self) -> Result<OsString, &'static str> {
+        let Some(bytes) = &self.name_bytes else {
+            return Ok(OsString::from(&self.name));
+        };
+        let name = OsString::from_vec(bytes.clone());
+        if name.to_string_lossy() != self.name {
+            return Err("report fields `name` and `name_bytes` disagree");
+        }
+        Ok(name)
+    }
+
+    fn file_stats(&self) -> Stats {
+        let flag = if self.hlnkc {
+            Flag::HardLink
+        } else if self.notreg {
+            Flag::NotRegular
+        } else {
+            Flag::Ok
+        };
+        Stats::file(self.asize, self.dsize, self.mtime).with_flag(flag)
+    }
+
+    /// Restores what a directory's entries do not tell.
+    fn complete(&self, stats: &mut Stats) {
+        stats.items = stats.items.max(self.items);
+        stats.size = stats.size.max(self.asize);
+        stats.usage = stats.usage.max(self.dsize);
+        stats.mtime = stats.mtime.max(self.mtime);
+        if self.read_error {
+            stats.flag = Flag::Unreadable;
+        } else if self.child_read_error {
+            stats.flag = Flag::ChildUnreadable;
+        } else if self.empty {
+            stats.flag = Flag::Empty;
+        }
+    }
+}
+
+enum Node {
+    Dir(Dir),
+    Object(Object),
+}
+
+/// Reads one element of a directory array: an object, or a subdirectory.
+struct Element {
+    /// Number of directories around it.
     depth: usize,
-    in_string: bool,
-    escaped: bool,
 }
 
-impl<R> DepthLimited<R> {
-    fn new(inner: R) -> Self {
-        Self {
-            inner,
-            depth: 0,
-            in_string: false,
-            escaped: false,
-        }
+impl<'de> DeserializeSeed<'de> for Element {
+    type Value = Node;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Node, D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
-impl<R: Read> Read for DepthLimited<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        // The envelope, an entry's attributes, and its raw name bytes.
-        const EXTRA_LEVELS: usize = 3;
+impl<'de> Visitor<'de> for Element {
+    type Value = Node;
 
-        let count = self.inner.read(buffer)?;
-        for &byte in &buffer[..count] {
-            if self.escaped {
-                self.escaped = false;
-            } else if self.in_string {
-                match byte {
-                    b'\\' => self.escaped = true,
-                    b'"' => self.in_string = false,
-                    _ => {}
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a file object or a directory array")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Node, A::Error> {
+        let object = Object::deserialize(MapAccessDeserializer::new(map))?;
+        for (field, value) in [
+            ("asize", object.asize),
+            ("dsize", object.dsize),
+            ("items", object.items),
+        ] {
+            if value < 0 {
+                return Err(Error::custom(format_args!(
+                    "report field `{field}` must not be negative"
+                )));
+            }
+        }
+        Ok(Node::Object(object))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Node, A::Error> {
+        let depth = self.depth + 1;
+        if depth > MAX_DEPTH {
+            return Err(Error::custom(format_args!(
+                "the report nests more than {MAX_DEPTH} directories"
+            )));
+        }
+        let Some(Node::Object(header)) = items.next_element_seed(Element { depth })? else {
+            return Err(Error::custom(
+                "a directory array starts with its own description",
+            ));
+        };
+
+        let mut dir = Dir::new(header.file_name().map_err(Error::custom)?);
+        while let Some(node) = items.next_element_seed(Element { depth })? {
+            match node {
+                Node::Dir(child) => {
+                    check_child(&dir, &child.name, &child.stats).map_err(Error::custom)?;
+                    dir.push_dir(child);
                 }
-            } else {
-                match byte {
-                    b'"' => self.in_string = true,
-                    b'[' | b'{' => self.depth += 1,
-                    b']' | b'}' => self.depth = self.depth.saturating_sub(1),
-                    _ => {}
-                }
-                if self.depth > MAX_DEPTH + EXTRA_LEVELS {
-                    return Err(bad_data(&format!(
-                        "the report nests more than {MAX_DEPTH} directories"
-                    )));
+                Node::Object(file) => {
+                    let name = file.file_name().map_err(Error::custom)?;
+                    let stats = file.file_stats();
+                    check_child(&dir, &name, &stats).map_err(Error::custom)?;
+                    dir.push_file(name, stats);
                 }
             }
         }
-        Ok(count)
+        header.complete(&mut dir.stats);
+        Ok(Node::Dir(dir))
     }
 }
 
-fn read_dir(items: &[Value], child: bool) -> io::Result<Dir> {
-    let (header, children) = items
-        .split_first()
-        .ok_or_else(|| bad_data("a directory array is never empty"))?;
-    let header = header
-        .as_object()
-        .ok_or_else(|| bad_data("a directory array starts with its own description"))?;
-
-    let name = read_name(header, "directory")?;
-    if child {
-        validate_child_name(&name)?;
-    }
-    let mut dir = Dir::new(&name);
-
-    for child in children {
-        match child {
-            Value::Array(subdir) => push_dir_checked(&mut dir, read_dir(subdir, true)?)?,
-            Value::Object(file) => {
-                let name = read_name(file, "file")?;
-                validate_child_name(&name)?;
-                let hard_link = flag_value(file, "hlnkc")?;
-                let not_regular = flag_value(file, "notreg")?;
-                let flag = if hard_link {
-                    Flag::HardLink
-                } else if not_regular {
-                    Flag::NotRegular
-                } else {
-                    Flag::Ok
-                };
-                // The exported totals already leave out repeated hard links.
-                let stats = Stats::file(
-                    nonnegative_number(file.get("asize"), "asize")?,
-                    nonnegative_number(file.get("dsize"), "dsize")?,
-                    number(file.get("mtime"), "mtime")?,
-                )
-                .with_flag(flag);
-                push_file_checked(&mut dir, &name, stats)?;
-            }
-            other => return Err(bad_data(&format!("unexpected tree element: {other}"))),
-        }
-    }
-
-    // Preserve recorded totals that are not recoverable from children.
-    if let Some(items) = header.get("items") {
-        dir.stats.items = dir
-            .stats
-            .items
-            .max(nonnegative_number(Some(items), "items")?);
-    }
-    if let Some(size) = header.get("asize") {
-        dir.stats.size = dir.stats.size.max(nonnegative_number(Some(size), "asize")?);
-    }
-    if let Some(usage) = header.get("dsize") {
-        dir.stats.usage = dir
-            .stats
-            .usage
-            .max(nonnegative_number(Some(usage), "dsize")?);
-    }
-    dir.stats.mtime = dir.stats.mtime.max(number(header.get("mtime"), "mtime")?);
-    let read_error = flag_value(header, "read_error")?;
-    let child_read_error = flag_value(header, "child_read_error")?;
-    let empty = flag_value(header, "empty")?;
-    if read_error {
-        dir.stats.flag = Flag::Unreadable;
-    } else if child_read_error {
-        dir.stats.flag = Flag::ChildUnreadable;
-    } else if empty {
-        dir.stats.flag = Flag::Empty;
-    }
-
-    Ok(dir)
-}
-
-fn push_file_checked(dir: &mut Dir, name: &OsStr, stats: Stats) -> io::Result<()> {
-    checked_sum(dir.stats.items, 1, "items")?;
-    if stats.flag != Flag::HardLink {
-        checked_sum(dir.stats.size, stats.size, "asize")?;
-        checked_sum(dir.stats.usage, stats.usage, "dsize")?;
-    }
-    dir.push_file(name, stats);
-    Ok(())
-}
-
-fn push_dir_checked(dir: &mut Dir, child: Dir) -> io::Result<()> {
-    checked_sum(dir.stats.items, child.stats.items, "items")?;
-    checked_sum(dir.stats.size, child.stats.size, "asize")?;
-    checked_sum(dir.stats.usage, child.stats.usage, "dsize")?;
-    dir.push_dir(child);
-    Ok(())
-}
-
-fn checked_sum(total: i64, value: i64, field: &str) -> io::Result<()> {
-    total
-        .checked_add(value)
-        .map(drop)
-        .ok_or_else(|| bad_data(&format!("report field `{field}` overflows the tree total")))
-}
-
-fn read_name(object: &Map<String, Value>, kind: &str) -> io::Result<OsString> {
-    let display = object
-        .get("name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad_data(&format!("a {kind} has no string name")))?;
-
-    let Some(raw) = object.get("name_bytes") else {
-        return Ok(OsString::from(display));
-    };
-    let bytes = raw
-        .as_array()
-        .ok_or_else(|| bad_data("report field `name_bytes` must be an array"))?;
-    let mut name = Vec::with_capacity(bytes.len());
-    for byte in bytes {
-        let byte = byte
-            .as_u64()
-            .and_then(|byte| u8::try_from(byte).ok())
-            .ok_or_else(|| bad_data("report field `name_bytes` must contain bytes"))?;
-        name.push(byte);
-    }
-
-    let name = OsString::from_vec(name);
-    if name.to_string_lossy() != display {
-        return Err(bad_data("report fields `name` and `name_bytes` disagree"));
-    }
-    Ok(name)
-}
-
-fn validate_child_name(name: &OsStr) -> io::Result<()> {
+/// Rejects a name that would lead outside `dir`, and totals that overflow.
+fn check_child(dir: &Dir, name: &OsStr, stats: &Stats) -> Result<(), String> {
     let mut components = Path::new(name).components();
-    if matches!(components.next(), Some(Component::Normal(part)) if part == name)
-        && components.next().is_none()
+    if !matches!(components.next(), Some(Component::Normal(part)) if part == name)
+        || components.next().is_some()
     {
-        Ok(())
-    } else {
-        Err(bad_data(
-            "an imported child name must be exactly one normal relative path component",
-        ))
+        return Err(
+            "an imported child name must be exactly one normal relative path component".into(),
+        );
     }
-}
 
-fn number(value: Option<&Value>, field: &str) -> io::Result<i64> {
-    match value {
-        None => Ok(0),
-        Some(value) => value
-            .as_i64()
-            .ok_or_else(|| bad_data(&format!("report field `{field}` must be an integer"))),
+    let (size, usage) = match stats.flag {
+        Flag::HardLink => (0, 0),
+        _ => (stats.size, stats.usage),
+    };
+    for (field, total, value) in [
+        ("items", dir.stats.items, stats.items),
+        ("asize", dir.stats.size, size),
+        ("dsize", dir.stats.usage, usage),
+    ] {
+        if total.checked_add(value).is_none() {
+            return Err(format!("report field `{field}` overflows the tree total"));
+        }
     }
-}
-
-fn nonnegative_number(value: Option<&Value>, field: &str) -> io::Result<i64> {
-    let value = number(value, field)?;
-    if value < 0 {
-        return Err(bad_data(&format!(
-            "report field `{field}` must not be negative"
-        )));
-    }
-    Ok(value)
-}
-
-fn flag_value(object: &serde_json::Map<String, Value>, field: &str) -> io::Result<bool> {
-    match object.get(field) {
-        None => Ok(false),
-        Some(Value::Bool(value)) => Ok(*value),
-        Some(_) => Err(bad_data(&format!(
-            "report field `{field}` must be a boolean"
-        ))),
-    }
-}
-
-fn bad_data(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn sample() -> Dir {
         let mut root = Dir::new("/tmp/sample");
@@ -425,7 +389,7 @@ mod tests {
     #[test]
     fn a_tree_survives_export_and_import_unchanged() {
         let original = sample();
-        let restored = round_trip(&original, Attributes::default());
+        let restored = round_trip(&original, Attributes::ALL);
 
         assert_eq!(restored.name, original.name);
         assert_eq!(restored.stats.size, original.stats.size);
@@ -453,7 +417,7 @@ mod tests {
         root.push_dir(empty);
         root.finish(1);
 
-        let restored = round_trip(&root, Attributes::default());
+        let restored = round_trip(&root, Attributes::ALL);
         let empty = restored
             .entries()
             .find(|entry| entry.name == "empty")
@@ -467,7 +431,7 @@ mod tests {
 
     #[test]
     fn flags_survive_the_round_trip() {
-        let restored = round_trip(&sample(), Attributes::default());
+        let restored = round_trip(&sample(), Attributes::ALL);
         let flag_of = |name: &str| {
             restored
                 .entries()
@@ -487,14 +451,14 @@ mod tests {
         let mut original = sample();
         original.stats.flag = Flag::ChildUnreadable;
 
-        let restored = round_trip(&original, Attributes::default());
+        let restored = round_trip(&original, Attributes::ALL);
         assert_eq!(restored.stats.flag, Flag::ChildUnreadable);
     }
 
     #[test]
     fn the_report_has_the_expected_envelope() {
         let mut buffer = Vec::new();
-        export(&sample(), &mut buffer, Attributes::default(), "9.9", 42).unwrap();
+        export(&sample(), &mut buffer, Attributes::ALL, "9.9", 42).unwrap();
         let document: Value = serde_json::from_slice(&buffer).unwrap();
 
         let envelope = document.as_array().unwrap();
@@ -522,12 +486,51 @@ mod tests {
     }
 
     #[test]
+    fn objects_omit_zeros_only_for_files_and_marks_only_on_request() {
+        let mut root = Dir::new("root");
+        root.push_file("fifo", Stats::file(0, 0, 0).with_flag(Flag::NotRegular));
+        let text = |attributes| {
+            let mut buffer = Vec::new();
+            write_dir(&root, &mut buffer, attributes).unwrap();
+            String::from_utf8(buffer).unwrap()
+        };
+        assert_eq!(
+            text(Attributes::ALL),
+            "[{\"name\":\"root\",\"asize\":0,\"dsize\":0,\"items\":2},\n\
+             {\"name\":\"fifo\",\"notreg\":true}]"
+        );
+        assert_eq!(
+            text(Attributes::default()),
+            "[{\"name\":\"root\"},\n{\"name\":\"fifo\"}]"
+        );
+    }
+
+    #[test]
+    fn repeated_hard_links_do_not_overflow_the_totals() {
+        let document = br#"[1,2,{},[{"name":"/root"},{"name":"a","asize":9223372036854775807},{"name":"b","asize":1,"hlnkc":true}]]"#;
+        assert!(import(document.as_slice()).is_ok());
+    }
+
+    #[test]
+    fn unexpected_elements_are_described() {
+        for (document, expected) in [
+            ("{}", "expected a four-element report envelope"),
+            ("[1,2,{},7]", "expected a file object or a directory array"),
+            ("[1,2,{},{\"name\":\"x\"}]", "not a directory array"),
+            ("[1,2,{},[[]]]", "starts with its own description"),
+        ] {
+            let error = import(document.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
     fn names_needing_escapes_survive() {
         let mut dir = Dir::new("/tmp/od\"d");
         dir.push_file("new\nline\t\"quoted\"", Stats::file(10, 10, 5));
         dir.finish(1);
 
-        let restored = round_trip(&dir, Attributes::default());
+        let restored = round_trip(&dir, Attributes::ALL);
         assert_eq!(&*restored.name, "/tmp/od\"d");
         assert_eq!(
             restored.entries().next().unwrap().name,
@@ -543,7 +546,7 @@ mod tests {
         dir.finish(1);
 
         let mut buffer = Vec::new();
-        export(&dir, &mut buffer, Attributes::default(), "test", 0).unwrap();
+        export(&dir, &mut buffer, Attributes::ALL, "test", 0).unwrap();
         assert!(
             String::from_utf8(buffer.clone())
                 .unwrap()
@@ -578,7 +581,7 @@ mod tests {
                     dir = parent;
                 }
                 let mut buffer = Vec::new();
-                export(&dir, &mut buffer, Attributes::default(), "t", 0).unwrap();
+                export(&dir, &mut buffer, Attributes::ALL, "t", 0).unwrap();
                 (dir.stats.items, import(buffer.as_slice()))
             };
             // ThreadSanitizer records calls in a fixed-size stack that this much
