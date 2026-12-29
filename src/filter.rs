@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use jiff::civil::Date;
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use regex::Regex;
 
 /// Which file extensions are counted.
@@ -48,7 +48,7 @@ impl TimeWindow {
         until: Option<&str>,
         max_age: Option<&str>,
         min_age: Option<&str>,
-        now: &Zoned,
+        now: &ZonedDateTime,
     ) -> Result<Self, String> {
         let mut window = Self::default();
 
@@ -78,7 +78,7 @@ enum DayEdge {
 }
 
 /// Parses an RFC 3339 timestamp or a local calendar date.
-fn parse_instant(value: &str, now: &Zoned, edge: DayEdge) -> Result<i128, String> {
+fn parse_instant(value: &str, now: &ZonedDateTime, edge: DayEdge) -> Result<i128, String> {
     if let Ok(timestamp) = value.parse::<Timestamp>() {
         return Ok(timestamp.as_nanosecond());
     }
@@ -91,7 +91,7 @@ fn parse_instant(value: &str, now: &Zoned, edge: DayEdge) -> Result<i128, String
         DayEdge::End => date.at(23, 59, 59, 999_999_999),
     };
     civil
-        .to_zoned(now.time_zone().clone())
+        .to_zoned_datetime(now.time_zone().clone())
         .map(|zoned| zoned.timestamp().as_nanosecond())
         .map_err(|err| format!("`{value}` has no valid local time: {err}"))
 }
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn time_window_bounds_combine_absolute_and_relative_flags() {
-        let now: Zoned = "2026-08-21T12:00:00+00:00[UTC]".parse().unwrap();
+        let now: ZonedDateTime = "2026-08-21T12:00:00+00:00[UTC]".parse().unwrap();
         let epoch_now = now.timestamp().as_nanosecond();
         let day = 86_400i128 * NANOS_PER_SECOND;
 
@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn absolute_time_filters_keep_subsecond_precision() {
-        let now: Zoned = "2026-08-21T12:00:00+00:00[UTC]".parse().unwrap();
+        let now: ZonedDateTime = "2026-08-21T12:00:00+00:00[UTC]".parse().unwrap();
         let window = TimeWindow::parse(
             Some("2026-08-21T12:00:00.750000000Z"),
             None,

@@ -407,7 +407,7 @@ fn build_filters(cli: &Cli, root: &Path) -> Result<Filters, Box<dyn Error>> {
 
     if cli.since.is_some() || cli.until.is_some() || cli.max_age.is_some() || cli.min_age.is_some()
     {
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
         filters.time(TimeWindow::parse(
             cli.since.as_deref(),
             cli.until.as_deref(),
