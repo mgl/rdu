@@ -178,14 +178,13 @@ jobs:
       - name: Build base and head
         run: |
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          # In a shared target directory, Cargo can take the head for the base.
+          (cd "$RUNNER_TEMP/base" && cargo build --release --locked)
           cargo build --release --locked
-          cp "target/$CARGO_BUILD_TARGET/release/rdu" "$RUNNER_TEMP/head-rdu"
-          cd "$RUNNER_TEMP/base"
-          cargo build --release --locked --target-dir "$GITHUB_WORKSPACE/target"
-          cp "$GITHUB_WORKSPACE/target/$CARGO_BUILD_TARGET/release/rdu" "$RUNNER_TEMP/base-rdu"
       - name: Compare
         run: |
-          python3 scripts/ci/perf_compare.py "$RUNNER_TEMP/base-rdu" "$RUNNER_TEMP/head-rdu" |
+          binary="target/$CARGO_BUILD_TARGET/release/rdu"
+          python3 scripts/ci/perf_compare.py "$RUNNER_TEMP/base/$binary" "$binary" |
             tee -a "$GITHUB_STEP_SUMMARY"
 
   leaks:
