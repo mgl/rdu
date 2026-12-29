@@ -228,6 +228,11 @@ impl Filters {
         self.types.is_some()
     }
 
+    /// Whether files are filtered individually, by type or by time.
+    pub(crate) fn selects_files(&self) -> bool {
+        self.types.is_some() || self.time.from.is_some() || self.time.to.is_some()
+    }
+
     pub(crate) fn has_dir_filter(&self) -> bool {
         self.ignore_hidden || self.needs_path()
     }

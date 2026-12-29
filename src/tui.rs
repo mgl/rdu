@@ -969,6 +969,7 @@ mod tests {
         std::fs::write(root.path().join("folder/file"), "data").unwrap();
         let mut model = live_model(root.path());
         let old_items = model.tree.items;
+        let old_usage = model.tree.usage;
         press(&mut model, KeyCode::Right);
         press(&mut model, KeyCode::Char('d'));
         model.batch.as_mut().unwrap().apply().unwrap();
@@ -977,7 +978,7 @@ mod tests {
         assert!(model.current_path().ends_with("folder"));
         assert!(model.rows().is_empty());
         assert_eq!(model.tree.items, old_items - 1);
-        assert_eq!(model.tree.usage, 0);
+        assert!(model.tree.usage < old_usage);
         assert_eq!(model.current().flag, Flag::Empty);
     }
 

@@ -2,8 +2,10 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::Arc;
 
 /// Apparent size charged to a directory with no counted children.
 pub const EMPTY_DIR_SIZE: i64 = 512;
@@ -81,6 +83,26 @@ pub struct Summary {
     pub items: i64,
     pub mtime: i64,
     pub flag: Flag,
+}
+
+/// Change to the charge carried by one name of a shared inode.
+#[derive(Debug)]
+pub struct Correction {
+    /// Directory below the root, each component NUL-terminated.
+    pub directory: Arc<[u8]>,
+    pub name: Box<[u8]>,
+    pub size: i64,
+    pub usage: i64,
+    pub flag: Flag,
+}
+
+impl Correction {
+    /// The directory component starting at byte `offset`.
+    fn component(&self, offset: usize) -> &[u8] {
+        let rest = &self.directory[offset..];
+        let end = rest.iter().position(|&byte| byte == 0);
+        &rest[..end.expect("components are NUL-terminated")]
+    }
 }
 
 /// A non-directory entry. `name_*` index into the owning [`Dir`]'s name pool.
@@ -301,13 +323,58 @@ impl Dir {
         self.dirs.push(child);
     }
 
+    /// Moves shared-file charges between the names of an inode.
+    ///
+    /// `corrections` must be sorted by directory. Totals change even where the
+    /// affected files are not stored.
+    pub fn correct(&mut self, corrections: &[Correction]) {
+        // An explicit stack keeps deep trees from exhausting the thread's own.
+        let mut pending = vec![(self, corrections, 0)];
+        while let Some((dir, corrections, depth)) = pending.pop() {
+            for correction in corrections {
+                dir.size += correction.size;
+                dir.usage += correction.usage;
+            }
+
+            let here = corrections.partition_point(|c| c.directory.len() == depth);
+            let (here, mut below) = corrections.split_at(here);
+            if !here.is_empty() {
+                let flags: HashMap<&[u8], Flag> = here.iter().map(|c| (&*c.name, c.flag)).collect();
+                for file in &mut dir.files {
+                    let start = file.raw_start as usize;
+                    let name = &dir.names[start..start + file.raw_len as usize];
+                    if let Some(&flag) = flags.get(name) {
+                        file.flag = flag;
+                    }
+                }
+            }
+
+            let mut children: HashMap<&[u8], &[Correction]> = HashMap::new();
+            while let Some(first) = below.first() {
+                let component = first.component(depth);
+                let count = below.partition_point(|c| c.component(depth) == component);
+                let (child, rest) = below.split_at(count);
+                children.insert(component, child);
+                below = rest;
+            }
+            if children.is_empty() {
+                continue;
+            }
+            for child in &mut dir.dirs {
+                if let Some(corrections) = children.get(child.fs_name.as_bytes()) {
+                    let depth = depth + child.fs_name.len() + 1;
+                    pending.push((child, corrections, depth));
+                }
+            }
+        }
+    }
+
     /// Applies the empty-directory rule after adding all children.
     pub fn finish(&mut self, child_count: usize) {
         let counted_anything = self.items > 1;
         if child_count == 0 || !counted_anything {
             self.items = 1;
             self.size += EMPTY_DIR_SIZE;
-            self.usage = 0;
             if child_count == 0 && self.flag == Flag::Ok {
                 self.flag = Flag::Empty;
             }
