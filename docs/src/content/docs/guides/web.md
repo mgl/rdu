@@ -24,14 +24,23 @@ browser: `BROWSER=firefox rdu --web ~`.
   it is.
 - Striped rectangles group entries that are too small to be drawn.
 
-Click a folder to open it, and a file to see its full path. **Largest files** lists
-the 200 largest files below the current folder.
+Click a folder to open it, and a file to see its full path.
+
+## Browse the tree
+
+Beside the map, **Tree** lists the same folder, largest first. The arrow of a folder
+unfolds it in place, so that several can be compared. Percentages are shares of the
+folder around. What you point at on one side is outlined on the other.
+
+**Largest files** lists the 200 largest files below the current folder.
 
 | Key | Action |
 | --- | --- |
-| `↑`, `↓` | Move in the list |
-| `→` or `Enter` | Open the selected folder |
-| `←` or `Backspace` | Return to the parent folder |
+| `↑`, `↓` | Move in the tree |
+| `→` | Unfold the selected folder |
+| `←` | Fold it, or go to the folder around |
+| `Enter` | Open the selected folder on the map |
+| `Backspace` | Return to the parent folder |
 | `Esc` | Close the details of a file |
 
 The type of a file comes from its extension. Files without a known one count as

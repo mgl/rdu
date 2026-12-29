@@ -26,6 +26,11 @@ let kind = null; // The only type of file to show.
 let picked = null; // The selected file.
 let requests = 0;
 
+const unfolded = new Set(); // Folders unfolded in the tree.
+const branches = new Map(); // Their contents, once received.
+const tiles = new Map(); // What is on the screen, by key.
+const rows = new Map();
+
 // ---------------------------------------------------------------- Formatting
 
 function size(bytes) {
@@ -48,6 +53,27 @@ function share(part, whole) {
 const count = (number, noun) => `${number.toLocaleString("en-US")} ${noun}${number === 1 ? "" : "s"}`;
 const isFolder = (entry) => entry.id !== undefined;
 const label = (entry) => (isFolder(entry) ? `${entry.name}/` : entry.name);
+
+/** Marks which folder the files of an answer are in, at every level. */
+function adopt(folder) {
+  for (const child of folder.children ?? []) {
+    if (isFolder(child)) adopt(child);
+    else child.folder = folder.id;
+  }
+  return folder;
+}
+
+/** Identifies an entry from one answer to the next, then the folders around it. */
+function keys(entry) {
+  const found = [];
+  let id = entry.id;
+  if (entry.folder !== undefined) {
+    found.push(`${entry.folder}/${entry.name}`);
+    id = entry.folder;
+  }
+  for (; id; id = id.slice(0, Math.max(0, id.lastIndexOf(".")))) found.push(id);
+  return found;
+}
 
 /** The bytes of an entry that the type filter keeps. */
 function shown(entry) {
@@ -94,11 +120,13 @@ async function open(id, { from = null, pick = null, remember = true } = {}) {
   }
   if (request !== requests) return; // Something else was asked for meanwhile.
   const same = view?.dir.id === answer.dir.id;
+  adopt(answer.dir);
   const left = view?.dir.id;
   view = answer;
   apparent = view.apparent;
   picked = pick;
   largest = null;
+  if (same) branches.clear(); // The sizes or the type changed.
   if (remember && !same) history.pushState({ id }, "");
   $("warning").hidden = !view.incomplete;
   $("warning").textContent = "Some folders could not be read, so these totals are too low.";
@@ -119,7 +147,7 @@ const goUp = () => view?.up != null && open(view.up);
 function choose(entry, from = null) {
   if (isFolder(entry)) {
     open(entry.id, { from });
-  } else if (entry.folder !== undefined && entry.folder !== view.dir.id) {
+  } else if (entry.below !== undefined && entry.folder !== view.dir.id) {
     setTab("folder");
     open(entry.folder, { pick: entry });
   } else {
@@ -222,6 +250,7 @@ function shorten(name, width) {
 function drawMap(from) {
   const map = $("map");
   const layer = element("div", "layer");
+  tiles.clear();
   const smallest = (view.dir.size * TILE_AREA) / (map.clientWidth * map.clientHeight);
 
   function fill(folder, box, depth) {
@@ -242,6 +271,7 @@ function drawMap(from) {
     node.entry = entry;
     layer.append(node);
     const isRest = entry.count !== undefined;
+    if (!isRest) tiles.set(keys(entry)[0], node);
     const isOpen = entry.children?.length > 0 && w > OPEN_WIDTH && h > OPEN_HEIGHT;
     if (isRest) {
       node.classList.add("rest");
@@ -285,6 +315,7 @@ function drawMap(from) {
   }
   for (const other of map.querySelectorAll(":scope > p")) other.remove();
   hideTip();
+  highlight();
 }
 
 // ---------------------------------------------------------------- List
@@ -296,80 +327,145 @@ function setTab(name) {
   press("show-largest", name === "largest");
 }
 
-/** Lists the folder or its largest files. `focus` is the folder just left. */
-async function drawList(focus) {
-  let entries = view.dir.children;
-  let rest = view.dir.rest;
-  if (tab() === "largest") {
-    if (!largest) {
-      const parameters = { id: view.dir.id, apparent };
+/** Asks for the contents of the unfolded folders that are among `entries`. */
+async function loadBranches(entries) {
+  await Promise.all(entries.filter((entry) => unfolded.has(entry.id)).map(async ({ id }) => {
+    if (!branches.has(id)) {
+      const parameters = { id, tiles: 1, apparent };
       if (kind !== null) parameters.kind = kind;
-      const asked = view;
-      try {
-        const answer = await source("largest", parameters);
-        if (asked !== view) return;
-        largest = answer;
-      } catch (error) {
-        fail(error);
-        return;
-      }
+      branches.set(id, adopt((await source("view", parameters)).dir));
     }
-    entries = largest;
-    rest = null;
-  }
-  entries = entries.filter((entry) => kind === null || shown(entry) > 0).sort((a, b) => shown(b) - shown(a));
-  const biggest = Math.max(1, ...entries.map(shown));
-  const whole = kind === null ? view.dir.size : view.dir.kinds[kind];
+    await loadBranches(branches.get(id).children);
+  }));
+}
 
-  const rows = entries.slice(0, 200).map((entry) => {
-    const button = element("button", isFolder(entry) ? "folder" : "", element("b", "", label(entry)), element("span", "", size(shown(entry))));
-    button.entry = entry;
-    button.title = label(entry);
-    const kinds = KINDS.map((_, index) => (kind !== null && index !== kind ? 0 : isFolder(entry) ? entry.kinds[index] : index === entry.kind ? entry.size : 0));
-    button.append(kindBar(kinds, biggest), element("em", "", share(shown(entry), whole)));
-    if (entry.folder !== undefined) button.append(element("small", "", entry.below || "in this folder"));
-    return element("li", "", button);
-  });
-  if (!rows.length) rows.push(element("p", "", kind === null ? "Nothing here." : `No ${KINDS[kind].toLowerCase()} here.`));
-  const hidden = Math.max(entries.length - 200, 0) + (kind === null ? rest?.count ?? 0 : 0);
-  if (hidden) rows.push(element("p", "", `and ${count(hidden, "smaller item")}`));
-  $("list").replaceChildren(...rows);
-  $("list").scrollTop = 0;
+async function loadLargest() {
+  const parameters = { id: view.dir.id, apparent };
+  if (kind !== null) parameters.kind = kind;
+  return source("largest", parameters);
+}
+
+/** Lists the folder as a tree, or its largest files. `left` is the folder just left. */
+async function drawList(left) {
+  const asked = view;
+  const isTree = tab() === "folder";
+  try {
+    if (isTree) await loadBranches(view.dir.children);
+    else largest ??= await loadLargest();
+  } catch (error) {
+    fail(error);
+    return;
+  }
+  if (asked !== view || isTree !== (tab() === "folder")) return;
+
+  const list = $("list");
+  const focused = document.activeElement.entry && keys(document.activeElement.entry)[0];
+  const { scrollTop } = list;
+  rows.clear();
+  list.setAttribute("role", isTree ? "tree" : "list");
+  list.replaceChildren(...(isTree ? branch(view.dir, 0) : largestRows()));
+  if (!list.childElementCount) list.append(element("p", "", kind === null ? "Nothing here." : `No ${KINDS[kind].toLowerCase()} here.`));
   highlight();
   drawDetail();
 
   // Keep the keyboard where the user was working.
-  const buttons = [...$("list").querySelectorAll("button")];
-  if (document.activeElement === document.body) {
-    const previous = buttons.find(({ entry }) => entry.id === focus || (focus && entry.id?.startsWith(`${focus}.`)) || (entry.id && focus?.startsWith(`${entry.id}.`)));
-    (previous ?? buttons[0])?.focus({ focusVisible: false });
+  if (rows.has(focused)) {
+    list.scrollTop = scrollTop;
+    rows.get(focused).focus({ preventScroll: true });
+  } else {
+    list.scrollTop = 0;
+    if (document.activeElement === document.body) {
+      const near = left === undefined ? null : keys({ id: left }).map((key) => rows.get(key)).find(Boolean);
+      (near ?? list.querySelector("button"))?.focus({ focusVisible: false });
+    }
   }
 }
 
-/** Finds an entry by identity, or a file by name: each answer has new objects. */
-const matches = (a, b) => a === b || (a && b && !isFolder(a) && !isFolder(b) && a.name === b.name && a.count === undefined
-  && b.count === undefined && (a.folder ?? view.dir.id) === (b.folder ?? view.dir.id) && a.size === b.size);
+const ranked = (entries) => entries.filter((entry) => kind === null || shown(entry) > 0).sort((a, b) => shown(b) - shown(a));
 
+/** Rows of a folder, each followed by its own if it is unfolded. */
+function branch(folder, level) {
+  const whole = shown(folder);
+  const entries = ranked(folder.children);
+  const nodes = entries.slice(0, 200).flatMap((entry) => {
+    const contents = unfolded.has(entry.id) && branches.get(entry.id);
+    const button = row(entry, whole, whole, level);
+    button.setAttribute("role", "treeitem");
+    button.setAttribute("aria-level", level + 1);
+    if (isFolder(entry)) button.setAttribute("aria-expanded", !!contents);
+    const item = element("li", "", button);
+    item.setAttribute("role", "none");
+    return contents ? [item, ...branch(contents, level + 1)] : [item];
+  });
+  const hidden = Math.max(entries.length - 200, 0) + (kind === null ? folder.rest?.count ?? 0 : 0);
+  if (hidden) {
+    const note = element("p", "", `and ${count(hidden, "smaller item")}`);
+    note.style.setProperty("--level", level);
+    nodes.push(note);
+  }
+  return nodes;
+}
+
+function largestRows() {
+  const entries = ranked(largest);
+  const biggest = entries.length ? shown(entries[0]) : 0;
+  return entries.map((entry) => {
+    const button = row(entry, shown(view.dir), biggest, 0);
+    button.append(element("small", "", entry.below || "in this folder"));
+    return element("li", "", button);
+  });
+}
+
+/** A row whose bar is full at `full` bytes, and whose share is of `whole`. */
+function row(entry, whole, full, level) {
+  const button = element("button", isFolder(entry) ? "folder" : "",
+    element("i", "fold"), element("b", "", label(entry)), element("em", "", share(shown(entry), whole)), element("span", "", size(shown(entry))));
+  const kinds = KINDS.map((_, index) => (kind !== null && index !== kind ? 0 : isFolder(entry) ? entry.kinds[index] : index === entry.kind ? entry.size : 0));
+  button.append(kindBar(kinds, Math.max(full, 1)));
+  button.style.setProperty("--level", level);
+  button.title = label(entry);
+  button.entry = entry;
+  rows.set(keys(entry)[0], button);
+  return button;
+}
+
+/** Folds or unfolds a folder of the tree. */
+async function toggle({ id }) {
+  if (!unfolded.delete(id)) unfolded.add(id);
+  await drawList();
+}
+
+/** Outlines an entry on both sides, or the closest folder shown around it. */
 function highlight(hovered = null) {
-  for (const node of document.querySelectorAll(".tile, #list button")) {
-    node.classList.toggle("hot", hovered !== null && matches(node.entry, hovered));
-    node.classList.toggle("picked", picked !== null && matches(node.entry, picked));
+  for (const [name, entry] of [["hot", hovered], ["picked", picked]]) {
+    for (const node of document.querySelectorAll(`.${name}`)) node.classList.remove(name);
+    if (!entry) continue;
+    for (const shownNodes of [tiles, rows]) {
+      const key = keys(entry).find((key) => shownNodes.has(key));
+      shownNodes.get(key)?.classList.add(name);
+    }
   }
 }
 
+/** The names from the root to a file of the current view. */
 function pathTo(entry) {
-  const names = [...view.crumbs.map((crumb) => crumb.name), entry.below, entry.name];
-  return names.filter(Boolean).join("/").replace(/^\/\//, "/");
+  const below = [];
+  if (entry.below === undefined) {
+    const around = keys(entry).slice(1).map((key) => rows.get(key)?.entry ?? tiles.get(key)?.entry);
+    for (const folder of around) if (folder) below.unshift(folder.name);
+  }
+  return [...view.crumbs.map((crumb) => crumb.name), ...below, entry.name].join("/").replace(/^\/\//, "/");
 }
 
 function drawDetail() {
   $("detail").hidden = !picked;
   if (!picked) return;
   const [name, about, path] = $("detail").children;
-  const here = picked.folder === view.dir.id ? { ...picked, below: "" } : picked;
   name.textContent = `${picked.name} – ${size(picked.size)}`;
   about.textContent = describe(picked);
-  path.textContent = pathTo(here);
+  // Found once, as folding a folder takes its name off the screen.
+  picked.path ??= pathTo(picked);
+  path.textContent = picked.path;
   $("copy").textContent = "Copy path";
 }
 
@@ -404,20 +500,20 @@ $("map").addEventListener("pointerleave", () => {
 });
 $("map").addEventListener("click", (event) => {
   const tile = event.target.closest(".tile");
-  if (tile?.entry.count === undefined && tile) {
-    if (!isFolder(tile.entry) && !view.dir.children.includes(tile.entry)) {
-      // A file further down: open the folder around it, with the file selected.
-      const parent = [...document.querySelectorAll(".tile.open")].findLast(({ entry }) => entry.children.includes(tile.entry));
-      open(parent.entry.id, { from: parent, pick: tile.entry });
-    } else {
-      choose(tile.entry, tile);
-    }
+  if (!tile || tile.entry.count !== undefined) return;
+  if (tile.entry.folder !== undefined && tile.entry.folder !== view.dir.id) {
+    // A file further down: open the folder around it, with the file selected.
+    open(tile.entry.folder, { from: tiles.get(tile.entry.folder), pick: tile.entry });
+  } else {
+    choose(tile.entry, tile);
   }
 });
 
 $("list").addEventListener("click", (event) => {
   const button = event.target.closest("button");
-  if (button) choose(button.entry, [...document.querySelectorAll(".tile")].find(({ entry }) => entry === button.entry));
+  if (!button) return;
+  if (tab() === "folder" && isFolder(button.entry) && event.target.closest(".fold")) toggle(button.entry);
+  else choose(button.entry, tiles.get(keys(button.entry)[0]));
 });
 $("list").addEventListener("pointerover", (event) => highlight(event.target.closest("button")?.entry ?? null));
 $("list").addEventListener("focusin", (event) => highlight(event.target.entry ?? null));
@@ -428,13 +524,25 @@ addEventListener("keydown", (event) => {
   const buttons = [...$("list").querySelectorAll("button")];
   const at = buttons.indexOf(document.activeElement);
   const move = (index) => buttons[Math.max(0, Math.min(index, buttons.length - 1))]?.focus();
+  const entry = buttons[at]?.entry;
+  const isTree = tab() === "folder";
+  const isUnfolded = entry && unfolded.has(entry.id);
   const actions = {
     ArrowDown: () => move(at + 1),
     ArrowUp: () => move(at - 1),
     Home: () => move(0),
     End: () => move(buttons.length - 1),
-    ArrowRight: () => buttons[at]?.click(),
-    ArrowLeft: goUp,
+    ArrowRight: () => {
+      if (!isTree) buttons[at]?.click();
+      else if (isUnfolded) move(at + 1);
+      else if (entry && isFolder(entry)) toggle(entry);
+    },
+    ArrowLeft: () => {
+      const around = entry && isTree && keys(entry).slice(1).map((key) => rows.get(key)).find(Boolean);
+      if (isTree && isUnfolded) toggle(entry);
+      else if (around) around.focus();
+      else goUp();
+    },
     Backspace: goUp,
     Escape: () => {
       picked = null;
