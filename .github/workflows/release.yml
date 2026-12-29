@@ -310,11 +310,29 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
 
+  # Pages only accepts deployments from main, so this cannot be a job of the tag.
   pages:
     if: github.ref_type == 'tag'
     needs: publish
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     permissions:
-      contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/pages.yml
+      actions: write
+    steps:
+      - name: Publish the site from main and wait for it
+        run: |
+          run="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/pages.yml/dispatches" \
+            -f ref=main -F return_run_details=true --jq .workflow_run_id)"
+          echo "Started $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+          conclusion=""
+          until [[ -n "$conclusion" ]]; do
+            sleep 10
+            conclusion="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '.conclusion // ""')"
+          done
+          [[ "$conclusion" == success ]]
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  published:
+    needs: pages
+    uses: ./.github/workflows/published.yml

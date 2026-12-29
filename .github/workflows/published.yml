@@ -1,0 +1,49 @@
+name: Published packages
+
+# Installs the published packages like a user would. Releases end with this check.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/published.yml"
+      - "scripts/test-published.sh"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+        system:
+          - archive
+          - image
+          - debian:12
+          - debian:13
+          - ubuntu:24.04
+          - ubuntu:26.04
+          - fedora:latest
+          - rockylinux/rockylinux:9
+          - almalinux:10
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install and run rdu
+        run: |
+          version="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName[1:]')"
+          case "$SYSTEM" in
+            archive | image) bash scripts/test-published.sh "$SYSTEM" "$version" ;;
+            *)
+              docker run --rm --volume "$PWD/scripts:/scripts:ro" "$SYSTEM" \
+                bash /scripts/test-published.sh package "$version"
+              ;;
+          esac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYSTEM: ${{ matrix.system }}
