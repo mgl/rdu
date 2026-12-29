@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 
+import conventions
 import mutants_gate
 import perf_compare
 
@@ -62,7 +63,61 @@ def test_performance():
     assert failed([(0.001, 100)] * 3, [(0.003, 300)] * 3) == []
 
 
+def test_messages():
+    for valid in [
+        "fix: a",
+        "feat(tui)!: a\n\nBody\n",
+        "chore(deps): bump regex from 1.13.1 to 1.13.2",
+    ]:
+        assert conventions.message_error(valid) is None, valid
+    for invalid in [
+        "",
+        "Fix the scan",
+        "doc: a",
+        "fix:a",
+        "fix: ",
+        "Fix: a",
+        "fix(): a",
+        "fix: a\nbody",
+        "fixup! fix: a",
+        'Revert "fix: a"',
+    ]:
+        assert conventions.message_error(invalid), invalid
+
+
+def test_versions():
+    def valid(version, messages=(), tags=("v0.1.3", "v0.1.4")):
+        return conventions.version_error(version, tags, messages) is None
+
+    for version in ["1", "0.1", "v0.1.5", "00.1.5", "0.1.5-01", "0.1.5-", "0.1.5+a"]:
+        assert not valid(version), version
+    assert valid("0.1.4", ["feat: a"]), "a change without a release"
+    assert not valid("0.1.3"), "lower than the last release"
+    assert not valid("0.1.5", tags=()), "a shallow clone cannot be checked"
+
+    assert valid("0.1.5", ["fix: a", "Old style"])
+    assert not valid("0.1.6", ["fix: a"]), "skips a version"
+    assert not valid("0.2.1", ["fix: a"]), "skips a version"
+    assert not valid("0.1.5", ["fix: a", "feat: b"])
+    assert valid("0.2.0", ["fix: a", "feat: b"])
+    assert valid("1.0.0", ["fix: a"]), "a larger bump is a choice"
+    # Before 1.0.0, a breaking change needs a minor version.
+    for breaking in ["fix!: a", "fix(tui)!: a", "fix: a\n\nBREAKING CHANGE: b"]:
+        assert not valid("0.1.5", [breaking]), breaking
+        assert valid("0.2.0", [breaking]), breaking
+        assert not valid("1.3.0", [breaking], ["v1.2.3"]), breaking
+        assert valid("2.0.0", [breaking], ["v1.2.3"]), breaking
+
+    candidates = ["v0.1.4", "v0.2.0-rc.2", "v0.2.0-rc.10"]
+    assert valid("0.2.0-rc.11", ["feat: a"], candidates)
+    assert not valid("0.2.0-rc.3", ["feat: a"], candidates), "10 is after 3"
+    assert valid("0.2.0", ["feat: a"], candidates)
+    assert not valid("0.1.5-rc.1", ["feat: a"])
+
+
 if __name__ == "__main__":
     test_mutants()
     test_performance()
+    test_messages()
+    test_versions()
     print("gate tests passed")

@@ -15,6 +15,7 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - "Containerfile"
+      - "scripts/ci/conventions.py"
 
 permissions:
   contents: read
@@ -29,7 +30,28 @@ env:
 
 # Pin the runner image: packaging depends on the distribution's rpm and apt tools.
 jobs:
+  version:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The commits since the last release decide which version is valid.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check that the release comes from main
+        if: github.ref_type == 'tag'
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::The tagged commit is not on main"
+            exit 1
+          fi
+      - name: Check release version
+        run: python3 scripts/ci/conventions.py version ${RELEASE_TAG:+"$RELEASE_TAG"}
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -49,17 +71,6 @@ jobs:
           sudo apt-get install --yes musl-tools
         env:
           TARGET: ${{ matrix.target }}
-      - name: Check release version
-        if: github.ref_type == 'tag'
-        run: |
-          version="$(cargo metadata --no-deps --format-version 1 --locked |
-            python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rdu"))')"
-          if [[ "$RELEASE_TAG" != "v$version" ]]; then
-            echo "::error::Tag $RELEASE_TAG does not match Cargo.toml version v$version"
-            exit 1
-          fi
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
       - name: Test and build static binary
         run: |
           cargo test --locked --target "$TARGET"

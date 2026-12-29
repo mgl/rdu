@@ -1,0 +1,62 @@
+# Git hooks, run by prek (https://prek.j178.dev): `prek install` enables them.
+# CI runs the same file, so versions are only pinned here.
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+default_stages: [pre-commit]
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # frozen: v6.0.0
+    hooks:
+      - id: check-added-large-files
+      - id: check-merge-conflict
+      - id: check-toml
+      - id: check-yaml
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: 8dc88d495a00d8777322d609d3bbeb32fe16bfda # frozen: v0.12.0.1
+    hooks:
+      - id: shellcheck
+
+  - repo: https://github.com/Mateusz-Grzelinski/actionlint-py
+    rev: 805f85e558841bf4d852335e036b33d2b26be1cc # frozen: v1.7.12.25
+    hooks:
+      - id: actionlint
+        # Lets actionlint check the scripts inside workflows.
+        additional_dependencies: [shellcheck-py==0.12.0.1]
+
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: c7d31dc612dffdd4d3b2f2b88b9660d3ab057ee8 # frozen: v1.33.1
+    hooks:
+      - id: zizmor
+        args: [--no-progress, --min-severity=medium]
+
+  - repo: local
+    hooks:
+      - id: rustfmt
+        name: cargo fmt
+        language: system
+        entry: cargo fmt --all -- --check
+        types: [rust]
+        pass_filenames: false
+      - id: conventional-commit
+        name: conventional commit message
+        language: system
+        entry: python3 scripts/ci/conventions.py message
+        stages: [commit-msg]
+      - id: version
+        name: semantic version
+        language: system
+        entry: python3 scripts/ci/conventions.py version
+        stages: [pre-push]
+        always_run: true
+        pass_filenames: false
+      - id: clippy
+        name: cargo clippy
+        language: system
+        entry: cargo clippy --all-targets --locked -- -D warnings
+        stages: [pre-push]
+        always_run: true
+        pass_filenames: false

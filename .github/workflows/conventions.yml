@@ -1,0 +1,39 @@
+name: Conventions
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    # `edited` covers title changes, without running all of CI again.
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conventions-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  conventions:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A squash merge uses the title as its commit message.
+      - name: Check the pull request title
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/ci/conventions.py title "$TITLE"
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+      - name: Check commit messages
+        if: always()
+        run: python3 scripts/ci/conventions.py commits "$BASE"
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+      - name: Check the version
+        if: always()
+        run: python3 scripts/ci/conventions.py version
