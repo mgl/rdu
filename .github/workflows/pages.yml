@@ -16,8 +16,8 @@ on:
       - "assets/**"
       - "docs/**"
       - "scripts/site.sh"
+  # Releases also start it, to publish the packages.
   workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
@@ -31,7 +31,6 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      # A release runs on a tag, which may be older than the published pages.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event_name != 'pull_request' && 'main' || '' }}
