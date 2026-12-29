@@ -14,6 +14,15 @@ export default defineConfig({
         "rdu is a fast disk usage analyzer for Linux: an interactive terminal browser, scriptable output and gdu-compatible JSON reports.",
       logo: { src: "./src/assets/logo.svg", alt: "" },
       favicon: "/favicon.svg",
+      head: [
+        {
+          tag: "meta",
+          attrs: {
+            property: "og:image",
+            content: "https://raw.githubusercontent.com/mgl/rdu/main/assets/browser.png",
+          },
+        },
+      ],
       social: [
         { icon: "github", label: "GitHub", href: "https://github.com/mgl/rdu" },
       ],
