@@ -161,38 +161,51 @@ jobs:
   performance:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    env:
+      # The published binaries, which have their own allocator.
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: benchmark
+      - name: Install musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
+          rustup target add "$CARGO_BUILD_TARGET"
       - name: Build base and head
         run: |
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          # In a shared target directory, Cargo can take the head for the base.
+          (cd "$RUNNER_TEMP/base" && cargo build --release --locked)
           cargo build --release --locked
-          cp target/release/rdu "$RUNNER_TEMP/head-rdu"
-          cd "$RUNNER_TEMP/base"
-          cargo build --release --locked --target-dir "$GITHUB_WORKSPACE/target"
-          cp "$GITHUB_WORKSPACE/target/release/rdu" "$RUNNER_TEMP/base-rdu"
       - name: Compare
         run: |
-          python3 scripts/ci/perf_compare.py "$RUNNER_TEMP/base-rdu" "$RUNNER_TEMP/head-rdu" |
+          binary="target/$CARGO_BUILD_TARGET/release/rdu"
+          python3 scripts/ci/perf_compare.py "$RUNNER_TEMP/base/$binary" "$binary" |
             tee -a "$GITHUB_STEP_SUMMARY"
 
   leaks:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
+    env:
+      # The published binaries, which have their own allocator.
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
+          rustup target add "$CARGO_BUILD_TARGET"
       - run: cargo build --locked
       - name: Check descriptors, threads, memory and terminal over a long session
-        run: python3 scripts/ci/leaks.py target/debug/rdu
+        run: python3 scripts/ci/leaks.py "target/$CARGO_BUILD_TARGET/debug/rdu"
 
   sanitizers:
     name: sanitizers (${{ matrix.sanitizer }})
