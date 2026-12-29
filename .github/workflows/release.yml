@@ -27,13 +27,14 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
+# Pin the runner image: packaging depends on the distribution's rpm and apt tools.
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest
+          - runner: ubuntu-26.04
             target: x86_64-unknown-linux-musl
           - runner: ubuntu-26.04-arm
             target: aarch64-unknown-linux-musl
@@ -94,10 +95,7 @@ jobs:
 
   container:
     needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -125,35 +123,10 @@ jobs:
               --cap-drop ALL --user "$(id -u):$(id -g)" \
               --volume "$GITHUB_WORKSPACE:/data:ro" rdu:test-"$arch" -n -s /data
           done
-      - uses: docker/login-action@v4
-        if: github.ref_type == 'tag'
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v6
-        id: metadata
-        with:
-          images: ghcr.io/${{ github.repository }}
-          flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}}
-            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
-            type=ref,event=pr
-      - uses: docker/build-push-action@v7
-        with:
-          context: ${{ runner.temp }}/container
-          file: Containerfile
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.ref_type == 'tag' }}
-          tags: ${{ steps.metadata.outputs.tags }}
-          labels: ${{ steps.metadata.outputs.labels }}
 
   packages:
     needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -222,39 +195,118 @@ jobs:
             dist/*.deb
             dist/*.rpm
           if-no-files-found: error
-      - name: Generate checksums
-        if: github.ref_type == 'tag'
-        working-directory: dist
-        run: sha256sum -- rdu-*.tar.gz *.deb *.rpm > SHA256SUMS
-      - name: Publish GitHub release
+      - name: Archive package repository
         if: github.ref_type == 'tag'
         run: |
-          gh release create "$RELEASE_TAG" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "$RELEASE_TAG"
+          tar --exclude=./.git -czf "$RUNNER_TEMP/package-repository.tar.gz" \
+            -C "$RUNNER_TEMP/package-repository" .
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
+        with:
+          name: package-repository
+          path: ${{ runner.temp }}/package-repository.tar.gz
+          if-no-files-found: error
+
+  # Nothing is published until every binary, image and package has been tested.
+  # Each step can be repeated, so a failed run can be re-run safely.
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [container, packages]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rdu-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-packages
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: package-repository
+          path: ${{ runner.temp }}
+      - name: Prepare container build context
+        run: |
+          context="$RUNNER_TEMP/container"
+          mkdir -p "$context/amd64" "$context/arm64"
+          tar -xzf dist/rdu-x86_64-unknown-linux-musl.tar.gz -C "$context/amd64" rdu
+          tar -xzf dist/rdu-aarch64-unknown-linux-musl.tar.gz -C "$context/arm64" rdu
+          cp LICENSE "$context/"
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum -- rdu-*.tar.gz *.deb *.rpm > SHA256SUMS
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v6
+        id: metadata
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      - name: Publish GitHub release
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --generate-notes --title "$RELEASE_TAG"
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: ${{ runner.temp }}/container
+          file: Containerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
       - name: Save package repository
-        if: github.ref_type == 'tag'
-        working-directory: ${{ runner.temp }}/package-repository
         run: |
+          repository="$RUNNER_TEMP/package-repository"
+          if [[ -n "$(git ls-remote origin refs/heads/gh-pages)" ]]; then
+            git fetch origin refs/heads/gh-pages
+            git worktree add --detach "$repository" FETCH_HEAD
+          else
+            git worktree add --detach "$repository"
+            git -C "$repository" switch --orphan package-repository
+          fi
+          # Replace the content so that files removed by packaging disappear too.
+          find "$repository" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf -- {} +
+          tar -xzf "$RUNNER_TEMP/package-repository.tar.gz" -C "$repository"
+          cd "$repository"
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git add .
-          git commit -m "Publish packages for $RELEASE_TAG"
-          git push origin HEAD:refs/heads/gh-pages
+          git add --all .
+          if ! git diff --cached --quiet; then
+            git commit -m "Publish packages for $RELEASE_TAG"
+            git push origin HEAD:refs/heads/gh-pages
+          fi
         env:
           RELEASE_TAG: ${{ github.ref_name }}
       - uses: actions/upload-pages-artifact@v5
-        if: github.ref_type == 'tag'
         with:
           path: ${{ runner.temp }}/package-repository
 
   deploy:
     if: github.ref_type == 'tag'
-    needs: packages
-    runs-on: ubuntu-latest
+    needs: publish
+    runs-on: ubuntu-26.04
     permissions:
       pages: write
       id-token: write
