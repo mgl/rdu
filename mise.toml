@@ -8,6 +8,8 @@
 "cargo:parallel-disk-usage" = "0.24.0"
 gdu = "5.38.0"
 dua = "2.46.0"
+# Git hooks: run `prek install` once.
+prek = "0.6.2"
 
 [tasks.build]
 description = "Build the Rust rdu binary"
@@ -30,8 +32,12 @@ description = "Check Rust source formatting"
 run = "cargo fmt --all -- --check"
 
 [tasks.scripts-check]
-description = "Lint and test the shell scripts"
-run = "shellcheck scripts/*.sh && bash scripts/test.sh"
+description = "Test the shell scripts and the CI gates"
+run = "bash scripts/test.sh && python3 scripts/ci/test_gates.py"
+
+[tasks.hooks]
+description = "Run the formatting and lint hooks on every file"
+run = "prek run --all-files"
 
 [tasks.bench]
 description = "Benchmark against diskus, dua, du, dust, pdu, ncdu and gdu"

@@ -4,15 +4,19 @@
 used locally and in CI.
 
 ```sh
-cargo fmt --all -- --check
+prek install          # once per clone: enable the Git hooks
+prek run --all-files  # formatting and linters
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo build --release --locked
-shellcheck scripts/*.sh
 bash scripts/test.sh
+python3 scripts/ci/test_gates.py
 ```
 
-Mise equivalents: `mise run fmt-check`, `mise run lint`, `mise run test`, and
+[prek](https://github.com/j178/prek) installs the linters itself, at the versions
+in [`.pre-commit-config.yaml`](.pre-commit-config.yaml), which CI also uses.
+
+Mise equivalents: `mise run hooks`, `mise run lint`, `mise run test`, and
 `mise run scripts-check`. CI runs checks separately from release-build benchmarks.
 
 Benchmark scripts rebuild in release mode before measuring.
@@ -20,6 +24,32 @@ Benchmark scripts rebuild in release mode before measuring.
 [`mise.toml`](mise.toml) pins optional tools, such as `cargo:hyperfine`.
 Cold-cache runs drop the host page cache and require passwordless sudo or
 `RDU_DROP_CACHES_CMD`.
+
+## Commits and versions
+
+Commit messages and pull request titles follow
+[Conventional Commits](https://www.conventionalcommits.org), with one of these
+types: `build`, `chore`, `ci`, `docs`, `feat`, `fix`, `perf`, `refactor`,
+`revert`, `style` or `test`. A Git hook and CI check them.
+
+`main` only accepts commits with a
+[verified signature](https://docs.github.com/en/authentication/managing-commit-signature-verification).
+Sign your own commits with `git config commit.gpgsign true`. Pull requests are
+squashed, and GitHub signs the resulting commit.
+
+Versions follow [Semantic Versioning](https://semver.org), and the commits since
+the last release set the smallest bump allowed:
+
+| Commits contain | Before 1.0.0 | From 1.0.0 |
+| --- | --- | --- |
+| A breaking change (`feat!:` or `BREAKING CHANGE:`) | minor | major |
+| `feat` | minor | minor |
+| Anything else | patch | patch |
+
+To release, change `version` in `Cargo.toml`, run `cargo check` to update
+`Cargo.lock`, merge that as `chore: release vX.Y.Z`, then tag the commit on
+`main` with `vX.Y.Z`. Nothing is built or published if the tag, `Cargo.toml` and
+the commits disagree.
 
 ## Continuous integration
 
