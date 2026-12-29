@@ -1,0 +1,32 @@
+---
+import Diagram from "./Diagram.astro";
+---
+
+<Diagram
+  height={172}
+  label="Two names, report.pdf and copy.pdf, are hard links to the same 40 MiB of data. The first adds 40 MiB to the total and the second adds nothing. A symlink, latest, points to the name report.pdf and adds only its own size."
+  caption="The data is counted with one of its names. The other is flagged H, and a symlink is flagged @."
+>
+  <text class="note" x="0" y="12">Name</text>
+  <text class="note mid" x="222" y="12">Data on disk</text>
+  <text class="note end" x="360" y="12">Counted</text>
+
+  <rect class="box" x="0.5" y="24.5" width="110" height="30" rx="4"></rect>
+  <text class="mono" x="10" y="44">report.pdf</text>
+  <rect class="box" x="0.5" y="76.5" width="110" height="30" rx="4"></rect>
+  <text class="mono" x="10" y="96">copy.pdf</text>
+  <rect class="box" x="0.5" y="128.5" width="110" height="30" rx="4"></rect>
+  <text class="mono" x="10" y="148">latest</text>
+
+  <rect class="used" x="182" y="44" width="80" height="44" rx="4"></rect>
+  <text class="on-used mid" x="222" y="71">40 MiB</text>
+
+  <path class="line" d="M111 39.500L178 57" marker-end="url(#arrow)"></path>
+  <path class="line" d="M111 91.500L178 75" marker-end="url(#arrow)"></path>
+  <path class="line" stroke-dasharray="3 3" d="M111 143.500H142V48H115" marker-end="url(#arrow)"></path>
+  <text class="note" x="150" y="147">symlink to the name</text>
+
+  <text class="strong end" x="360" y="44">40 MiB</text>
+  <text class="end" x="360" y="96">H, nothing</text>
+  <text class="end" x="360" y="147">@, its own size</text>
+</Diagram>

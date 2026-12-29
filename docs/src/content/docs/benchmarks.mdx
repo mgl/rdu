@@ -1,0 +1,42 @@
+---
+title: Benchmarks
+description: Scan times of rdu and seven other disk usage tools, and how to reproduce them.
+---
+
+import Benchmark from "../../components/Benchmark.astro";
+
+Time to scan three directory trees with the output discarded.
+Shorter is better, and the last column compares each tool with rdu. Results depend
+on the hardware, the filesystem, the directory layout and the cache.
+
+## Warm cache
+
+<Benchmark cache="warm" />
+
+Hyperfine flagged a slow first measured run for `dua` on `flat-1m`; it remains
+included in the mean.
+
+## Cold cache
+
+The page cache is dropped before each run. These results are older than the warm
+ones, and were not measured again since.
+
+<Benchmark cache="cold" />
+
+## Reproduce
+
+Run the warm-cache suite from a clone of the repository. Skip the first command if
+the fixtures already exist. Hyperfine 2.0 requires an explicit shell for the scripts' redirections:
+
+```sh
+./scripts/make-fixtures.sh
+mise exec -- bash -c '
+  hyperfine() { command hyperfine --shell=sh "$@"; }
+  export -f hyperfine
+  ./scripts/bench-suite.sh --cache warm
+'
+```
+
+Cold-cache testing was skipped to avoid clearing the host-wide page cache.
+Use `--cache both` instead of `--cache warm` only when that disruption is
+acceptable and cache-dropping permissions are available.

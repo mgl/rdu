@@ -3,11 +3,17 @@ title: How sizes are counted
 description: Disk usage and apparent size, hard links, symlinks, filesystems and incomplete scans.
 ---
 
+import LinksDiagram from "../../../components/LinksDiagram.astro";
+import SizesDiagram from "../../../components/SizesDiagram.astro";
+import WorkersDiagram from "../../../components/WorkersDiagram.astro";
+
 ## Disk usage and apparent size
 
 By default, rdu reports the blocks that files and directories occupy on disk, as
 `du` does. `-a` reports the apparent size, which is the length of each file. The
 two differ most for sparse files, whose length can far exceed the space they use.
+
+<SizesDiagram />
 
 ```sh
 rdu -n ~        # space used on disk
@@ -35,6 +41,8 @@ blocks of the directories.
   is a file. Symlinks to directories are never followed, except the scan root.
 - `-x` stays on the filesystem of the scan root.
 
+<LinksDiagram />
+
 ## Incomplete scans
 
 Paths that cannot be read, files with invalid size metadata, and directories nested
@@ -60,6 +68,8 @@ output:
 rdu uses several workers per core, because a scan spends most of its time waiting
 for metadata. `-m N` limits them. `--sequential` uses a single one, which can be
 better on rotating disks.
+
+<WorkersDiagram />
 
 ```sh
 rdu -m 8 ~

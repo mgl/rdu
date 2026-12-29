@@ -1,0 +1,25 @@
+---
+import Diagram from "./Diagram.astro";
+---
+
+<Diagram
+  height={196}
+  label="A 5 KiB file uses two 4 KiB blocks, so its disk usage is 8 KiB. A sparse file 24 KiB long with data in two blocks also uses 8 KiB."
+  caption="Files with different lengths can use the same space on disk. Here each block is 4 KiB."
+>
+  <text class="strong" x="0" y="14">Small file</text>
+  <rect class="used" x="0" y="26" width="58" height="30"></rect>
+  <rect class="used" x="60" y="26" width="14" height="30"></rect>
+  <rect class="empty" x="74" y="26.5" width="44" height="29"></rect>
+  <text class="note" x="128" y="46">rest of the block, unused</text>
+  <text x="0" y="78">Apparent size 5 KiB</text>
+  <text class="end" x="360" y="78">Disk usage 8 KiB</text>
+
+  <text class="strong" x="0" y="122">Sparse file</text>
+  <rect class="used" x="0" y="134" width="58" height="30"></rect>
+  <rect class="empty" x="60.5" y="134.5" width="238" height="29"></rect>
+  <text class="note mid" x="179" y="154">hole, not stored on disk</text>
+  <rect class="used" x="301" y="134" width="58" height="30"></rect>
+  <text x="0" y="186">Apparent size 24 KiB</text>
+  <text class="end" x="360" y="186">Disk usage 8 KiB</text>
+</Diagram>
