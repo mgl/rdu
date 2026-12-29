@@ -498,6 +498,22 @@ mod tests {
     }
 
     #[test]
+    fn directories_only_open_beneath_their_parent_and_without_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        std::fs::create_dir_all(parent.join("real/child")).unwrap();
+        std::fs::write(parent.join("file"), "").unwrap();
+        std::os::unix::fs::symlink("real", parent.join("link")).unwrap();
+        let dirfd = std::fs::File::open(&parent).unwrap();
+        let open = |name: &str| open_dir(dirfd.as_fd(), OsStr::new(name));
+
+        open("real/child").unwrap();
+        for refused in ["..", "file", "link", "link/child"] {
+            assert!(open(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
     fn a_symlinked_parent_cannot_redirect_marking_or_deletion() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
