@@ -6,7 +6,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use jiff::civil::Date;
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use regex::Regex;
 
 /// Which file extensions are counted.
@@ -48,7 +48,7 @@ impl TimeWindow {
         until: Option<&str>,
         max_age: Option<&str>,
         min_age: Option<&str>,
-        now: &Zoned,
+        now: &ZonedDateTime,
     ) -> Result<Self, String> {
         let mut window = Self::default();
 
@@ -78,7 +78,7 @@ enum DayEdge {
 }
 
 /// Parses an RFC 3339 timestamp or a local calendar date.
-fn parse_instant(value: &str, now: &Zoned, edge: DayEdge) -> Result<i128, String> {
+fn parse_instant(value: &str, now: &ZonedDateTime, edge: DayEdge) -> Result<i128, String> {
     if let Ok(timestamp) = value.parse::<Timestamp>() {
         return Ok(timestamp.as_nanosecond());
     }
@@ -91,7 +91,7 @@ fn parse_instant(value: &str, now: &Zoned, edge: DayEdge) -> Result<i128, String
         DayEdge::End => date.at(23, 59, 59, 999_999_999),
     };
     civil
-        .to_zoned(now.time_zone().clone())
+        .to_zoned_datetime(now.time_zone().clone())
         .map(|zoned| zoned.timestamp().as_nanosecond())
         .map_err(|err| format!("`{value}` has no valid local time: {err}"))
 }
@@ -152,6 +152,38 @@ pub fn parse_duration(input: &str) -> Result<i64, String> {
     flush(&mut digits, &mut unit)?;
 
     Ok(total)
+}
+
+/// Splits a comma-separated list of regular expressions.
+///
+/// Commas that are escaped or inside brackets are part of a pattern.
+pub fn split_patterns(list: &str) -> Vec<&str> {
+    let mut patterns = Vec::new();
+    let mut start = 0;
+    let mut nesting = 0usize;
+    let mut in_class = false;
+    let mut escaped = false;
+    for (index, ch) in list.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            _ if in_class => {}
+            '(' | '{' => nesting += 1,
+            ')' | '}' => nesting = nesting.saturating_sub(1),
+            ',' if nesting == 0 => {
+                patterns.push(&list[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    patterns.push(&list[start..]);
+    patterns
 }
 
 /// The complete set of inclusion rules for one scan.
@@ -228,6 +260,11 @@ impl Filters {
         self.types.is_some()
     }
 
+    /// Whether files are filtered individually, by type or by time.
+    pub(crate) fn selects_files(&self) -> bool {
+        self.types.is_some() || self.time.from.is_some() || self.time.to.is_some()
+    }
+
     pub(crate) fn has_dir_filter(&self) -> bool {
         self.ignore_hidden || self.needs_path()
     }
@@ -290,6 +327,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pattern_lists_split_only_on_top_level_commas() {
+        for (list, expected) in [
+            ("a,b", vec!["a", "b"]),
+            (
+                ".*/cache[0-9]{1,3},.*/tmp",
+                vec![".*/cache[0-9]{1,3}", ".*/tmp"],
+            ),
+            ("(a,b|c),[x,(],d", vec!["(a,b|c)", "[x,(]", "d"]),
+            (r"a\,b,c", vec![r"a\,b", "c"]),
+            ("one", vec!["one"]),
+        ] {
+            assert_eq!(split_patterns(list), expected, "{list}");
+        }
+    }
+
+    #[test]
     fn durations_accept_compound_and_reject_nonsense() {
         assert_eq!(parse_duration("30s").unwrap(), 30);
         assert_eq!(parse_duration("5m").unwrap(), 300);
@@ -314,7 +367,7 @@ mod tests {
 
     #[test]
     fn time_window_bounds_combine_absolute_and_relative_flags() {
-        let now: Zoned = "2026-08-21T12:00:00+00:00[UTC]".parse().unwrap();
+        let now: ZonedDateTime = "2026-08-21T12:00:00+00:00[UTC]".parse().unwrap();
         let epoch_now = now.timestamp().as_nanosecond();
         let day = 86_400i128 * NANOS_PER_SECOND;
 
@@ -343,7 +396,7 @@ mod tests {
 
     #[test]
     fn absolute_time_filters_keep_subsecond_precision() {
-        let now: Zoned = "2026-08-21T12:00:00+00:00[UTC]".parse().unwrap();
+        let now: ZonedDateTime = "2026-08-21T12:00:00+00:00[UTC]".parse().unwrap();
         let window = TimeWindow::parse(
             Some("2026-08-21T12:00:00.750000000Z"),
             None,

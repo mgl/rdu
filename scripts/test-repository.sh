@@ -21,8 +21,11 @@ gpgv --keyring "$work/keyring.gpg" "$repo/rpm/repodata/repomd.xml.asc" \
 mkdir -p "$work/rpmdb"
 rpmkeys --dbpath "$work/rpmdb" --import "$repo/rdu.asc"
 for package in "$dist/"*.rpm; do
-	rpmkeys --dbpath "$work/rpmdb" --checksig --verbose "$package" |
-		grep -E 'Signature.*: OK'
+	# rpm 4 prints "Signature, key ID ...: OK"; rpm 6 prints "signature, key fingerprint: ...: OK".
+	checksig="$(rpmkeys --dbpath "$work/rpmdb" --checksig --verbose "$package")" ||
+		{ printf 'invalid RPM signature:\n%s\n' "$checksig" >&2; exit 1; }
+	grep -iE 'signature.*: OK' <<< "$checksig" ||
+		{ printf 'no valid RPM signature found:\n%s\n' "$checksig" >&2; exit 1; }
 	[[ "$(rpm --dbpath "$work/rpmdb" -qp --qf '%{NAME}' "$package")" == rdu ]]
 	rpm --dbpath "$work/rpmdb" -qpl "$package" | grep -Fx /usr/bin/rdu
 done

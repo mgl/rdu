@@ -12,7 +12,7 @@ reports.
 - Allocated and apparent sizes, hard-link deduplication, and filesystem boundaries.
 - Path, extension, and modification-time filters.
 - Interactive sorting, navigation, and explicitly confirmed batch deletion.
-- Static x86-64 and ARM64 binaries..
+- Static x86-64 and ARM64 binaries.
 
 [Usage](#usage) · [Installation](#installation) · [Scanning](#scanning) ·
 [Terminal interface](#terminal-interface) · [Benchmarks](#benchmarks)
@@ -137,7 +137,7 @@ container-local; saving JSON reports requires a writable output mount.
 
 ### Source
 
-Requires Rust **1.99.1** or newer.
+Requires Rust **1.101.0** or newer.
 
 ```sh
 cargo install --git https://github.com/mgl/rdu.git
@@ -147,8 +147,10 @@ cargo install --git https://github.com/mgl/rdu.git
 
 ### Size accounting
 
-By default, sizes reflect allocated filesystem blocks. `-a` selects apparent
-size (file length), which can be substantially larger for sparse files.
+By default, sizes reflect allocated filesystem blocks, including those of the
+directories themselves, as in `du`. Extension and time filters report matching
+files only, without directory blocks. `-a` selects apparent size (file length),
+which can be substantially larger for sparse files.
 
 ```sh
 rdu -n -a "$HOME"
@@ -175,7 +177,8 @@ rdu -H "$HOME"                         # skip directories beginning with a dot
 ```
 
 `-I` matches regular expressions against complete absolute directory paths.
-Use `.*` for an arbitrary prefix or suffix.
+Use `.*` for an arbitrary prefix or suffix. Commas separate patterns, except
+inside brackets, as in `{1,3}`, or after a backslash.
 
 ```sh
 rdu -I '.*/(target|node_modules)' .
@@ -224,7 +227,7 @@ Multiple time filters are intersected.
 
 - Each hard-linked inode is counted once.
 - Symlinks are measured as links by default. `-L` measures file-symlink targets;
-  directory symlinks are never followed.
+  directory symlinks are never followed, except the scan root itself.
 - `-x` restricts traversal to the scan root's filesystem.
 
 The scanner uses several workers per available core to overlap metadata lookups.
@@ -237,7 +240,8 @@ rdu -m 8 "$HOME"
 rdu --sequential /mnt/hdd
 ```
 
-Unreadable paths and invalid size metadata are flagged and skipped. Allocated
+Unreadable paths, invalid size metadata, and directories nested more than 16,384
+levels deep are flagged and skipped. Allocated
 size is never replaced with an apparent-size estimate. An incomplete scan still
 produces the available results, then exits with a failure status.
 
@@ -304,7 +308,8 @@ removed recursively, including contents hidden by filters or unreadable during
 the scan.**
 
 - Deletion never follows symlinks, crosses filesystems, traverses symlinked
-  parents, or accepts marked entries whose identity has changed.
+  parents, or accepts marked entries whose identity has changed. A file that was
+  deleted and recreated is refused, even if it reuses the same inode number.
 - The scan root cannot be marked. Saved reports cannot modify the filesystem.
 - Deletion requires Linux `openat2` (kernel 5.6+) and permission to use it in the
   process sandbox. Unsupported environments fail explicitly when marking.

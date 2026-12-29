@@ -91,7 +91,10 @@ struct Cli {
     ignore_dirs: Vec<PathBuf>,
 
     /// Regular expressions matching paths to ignore.
-    #[arg(short = 'I', long, value_name = "PATTERNS", value_delimiter = ',')]
+    ///
+    /// Separate patterns with commas. Commas inside brackets, such as `{1,3}`,
+    /// or after a backslash belong to the pattern.
+    #[arg(short = 'I', long, value_name = "PATTERNS")]
     ignore_dirs_pattern: Vec<String>,
 
     /// Read ignore patterns from a file, one per line.
@@ -173,9 +176,49 @@ impl Cli {
     }
 }
 
+/// Stack of the thread that owns the tree. Pages are only used when touched;
+/// rendering, exporting and freeing a tree recurse once per directory level.
+const TREE_STACK: usize = 256 << 20;
+
+/// Open files needed at most: one per level of the deepest supported tree, plus
+/// one per worker.
+const OPEN_FILES: u64 = tree::MAX_DEPTH as u64 + 1024;
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(&cli) {
+    raise_open_file_limit();
+    std::thread::Builder::new()
+        .stack_size(TREE_STACK)
+        .spawn(move || report_outcome(&cli))
+        .and_then(|thread| {
+            thread
+                .join()
+                .map_err(|_| io::Error::other("the main thread panicked"))
+        })
+        .unwrap_or_else(|err| {
+            eprintln!("rdu: {err}");
+            ExitCode::FAILURE
+        })
+}
+
+/// Raises the soft limit on open files, which is often only 1024.
+///
+/// The walk keeps a directory open until everything below it is read. Without
+/// enough descriptors, deep directories would be reported as unreadable.
+fn raise_open_file_limit() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    let mut limit = getrlimit(Resource::Nofile);
+    let wanted = limit.maximum.map_or(OPEN_FILES, |max| max.min(OPEN_FILES));
+    if limit.current.is_some_and(|current| current < wanted) {
+        limit.current = Some(wanted);
+        // Shallow trees still work within the original limit.
+        let _ = setrlimit(Resource::Nofile, limit);
+    }
+}
+
+fn report_outcome(cli: &Cli) -> ExitCode {
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) if is_broken_pipe(err.as_ref()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -338,7 +381,12 @@ fn build_filters(cli: &Cli, root: &Path) -> Result<Filters, Box<dyn Error>> {
         .ignore_hidden(cli.no_hidden)
         .ignore_paths(root, &cli.ignore_dirs);
 
-    let mut patterns = cli.ignore_dirs_pattern.clone();
+    let mut patterns: Vec<String> = cli
+        .ignore_dirs_pattern
+        .iter()
+        .flat_map(|list| filter::split_patterns(list))
+        .map(str::to_owned)
+        .collect();
     if let Some(path) = &cli.ignore_from {
         patterns.extend(
             std::fs::read_to_string(path)?
@@ -359,7 +407,7 @@ fn build_filters(cli: &Cli, root: &Path) -> Result<Filters, Box<dyn Error>> {
 
     if cli.since.is_some() || cli.until.is_some() || cli.max_age.is_some() || cli.min_age.is_some()
     {
-        let now = jiff::Zoned::now();
+        let now = jiff::ZonedDateTime::now();
         filters.time(TimeWindow::parse(
             cli.since.as_deref(),
             cli.until.as_deref(),

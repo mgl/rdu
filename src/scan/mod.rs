@@ -1,6 +1,7 @@
 //! Parallel filesystem traversal using directory-relative `statx` calls,
 //! work stealing, and continuation-based completion.
 
+mod links;
 mod pool;
 
 use std::cell::{RefCell, UnsafeCell};
@@ -19,8 +20,9 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Statx, StatxFlags};
 use smallvec::SmallVec;
 
 use crate::filter::Filters;
-use crate::tree::{Dir, FileStats, Flag, Summary};
+use crate::tree::{Dir, FileStats, Flag, MAX_DEPTH, Summary};
 
+use links::{SharedFiles, Sighting};
 use pool::Spawner;
 
 /// `stat(2)` reports disk usage in 512-byte units.
@@ -35,7 +37,9 @@ const STATX_MASK: StatxFlags = StatxFlags::SIZE
     .union(StatxFlags::TYPE);
 
 /// Fields needed for directory traversal.
-const DIR_STATX_MASK: StatxFlags = StatxFlags::MTIME.union(StatxFlags::INO);
+const DIR_STATX_MASK: StatxFlags = StatxFlags::MTIME
+    .union(StatxFlags::INO)
+    .union(StatxFlags::BLOCKS);
 
 /// Entry count above which `statx` work is split.
 const STAT_PARALLEL_THRESHOLD: usize = 128;
@@ -110,9 +114,9 @@ impl Progress {
         }
     }
 
-    fn add_usage(&self, stats: FileStats) {
-        if self.enabled && stats.counted {
-            self.usage.fetch_add(stats.usage, Ordering::Relaxed);
+    fn add_usage(&self, usage: i64) {
+        if self.enabled {
+            self.usage.fetch_add(usage, Ordering::Relaxed);
         }
     }
 
@@ -157,7 +161,7 @@ impl InodeSet {
 }
 
 /// Inline storage for listing indices.
-type Entries = SmallVec<[u32; 16]>;
+type Entries = SmallVec<u32, 16>;
 
 /// Entry returned by `getdents64`, before `stat`.
 struct RawEntry {
@@ -184,15 +188,15 @@ enum ResolvedEntry {
 /// A directory's entries, with every name in a single allocation.
 #[derive(Default)]
 struct Listing {
-    names: SmallVec<[u8; 64]>,
-    entries: SmallVec<[RawEntry; 8]>,
+    names: SmallVec<u8, 64>,
+    entries: SmallVec<RawEntry, 8>,
 }
 
 impl Listing {
     /// Stores a name as Unix bytes followed by NUL.
     fn push(&mut self, name: &[u8], kind: FileType) {
         let start = self.names.len() as u32;
-        self.names.extend_from_slice(name);
+        self.names.extend(name);
         self.names.push(0);
         self.entries.push(RawEntry {
             name_start: start,
@@ -307,6 +311,8 @@ struct Node {
     parent: Option<Arc<Node>>,
     /// Index in the parent's result slots.
     slot: usize,
+    /// Index in the parent's listing.
+    entry: u32,
     depth: u32,
     /// Whether entries are stored for display.
     store: bool,
@@ -368,7 +374,9 @@ struct Walk<'a> {
     options: Options,
     progress: &'a Progress,
     links: InodeSet,
-    duplicate_links: AtomicBool,
+    /// Names of shared inodes, recorded when their owner must be settled later.
+    shared: Option<SharedFiles>,
+    duplicate_dirs: AtomicBool,
     visited_dirs: InodeSet,
     root_device: u64,
     parallel: bool,
@@ -383,8 +391,8 @@ pub fn run(
     progress: &Progress,
     workers: usize,
 ) -> io::Result<Dir> {
-    let (dir, duplicate_links) = run_once(root, filters, options, progress, workers)?;
-    if workers > 1 && duplicate_links {
+    let (dir, duplicate_dirs) = run_once(root, filters, options, progress, workers)?;
+    if workers > 1 && duplicate_dirs {
         progress.reset();
         return run_once(root, filters, options, progress, 1).map(|(dir, _)| dir);
     }
@@ -398,7 +406,8 @@ fn run_once(
     progress: &Progress,
     workers: usize,
 ) -> io::Result<(Dir, bool)> {
-    let dirfd = open_dir(rustix::fs::CWD, root, options.follow_symlinks)?;
+    // A symlink named on the command line is always resolved.
+    let dirfd = open_dir(rustix::fs::CWD, root, true)?;
     let stat = stat_dir(&dirfd)?;
 
     let walk = Walk {
@@ -406,7 +415,9 @@ fn run_once(
         options,
         progress,
         links: InodeSet::new(),
-        duplicate_links: AtomicBool::new(false),
+        // One worker visits names in order, and a bare total needs no owner.
+        shared: (workers > 1 && options.depth_cap != Some(0)).then(SharedFiles::default),
+        duplicate_dirs: AtomicBool::new(false),
         visited_dirs: InodeSet::with(device_of(&stat), stat.stx_ino),
         root_device: device_of(&stat),
         parallel: workers > 1,
@@ -415,6 +426,7 @@ fn run_once(
 
     let mut seed = Dir::new(root.as_os_str());
     seed.mtime = stat.stx_mtime.tv_sec;
+    walk.charge_dir(&mut seed, &stat);
 
     let start = Task::Root(Box::new(RootStart {
         dirfd,
@@ -425,11 +437,17 @@ fn run_once(
         walk.execute(task, spawner)
     });
 
-    let dir = walk.root.lock().expect("root result").take().expect(
+    let mut dir = walk.root.lock().expect("root result").take().expect(
         "the walk always publishes a root: every task either delivers into a \
          parent slot or, for the root, into this cell",
     );
-    Ok((dir, walk.duplicate_links.load(Ordering::Relaxed)))
+    let duplicate_dirs = walk.duplicate_dirs.load(Ordering::Relaxed);
+    if let Some(shared) = walk.shared
+        && !duplicate_dirs
+    {
+        shared.settle(&mut dir);
+    }
+    Ok((dir, duplicate_dirs))
 }
 
 impl Walk<'_> {
@@ -460,10 +478,19 @@ impl Walk<'_> {
         }
     }
 
-    /// Requests a deterministic sequential rescan after a shared inode was seen.
-    fn note_duplicate(&self) {
-        if !self.duplicate_links.load(Ordering::Relaxed) {
-            self.duplicate_links.store(true, Ordering::Relaxed);
+    /// Charges a directory's own blocks, as `du` does.
+    ///
+    /// File filters ask for the size of matching files, so they leave these out.
+    fn charge_dir(&self, seed: &mut Dir, stat: &Statx) {
+        if self.filters.selects_files() {
+            return;
+        }
+        match allocated_bytes(stat) {
+            Some(usage) => {
+                seed.usage = usage;
+                self.progress.add_usage(usage);
+            }
+            None => seed.mark_child_unreadable(),
         }
     }
 
@@ -494,6 +521,9 @@ impl Walk<'_> {
         }
 
         let named = parent.store;
+        if parent.depth as usize + 2 > MAX_DEPTH {
+            return self.unreadable(parent, slot, name, named);
+        }
         let child_fd = match open_dir(parent.dirfd.as_fd(), parent.listing.c_name(entry), false) {
             Ok(fd) => fd,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -511,17 +541,19 @@ impl Walk<'_> {
             return self.absent(parent, slot);
         }
         if !self.visited_dirs.insert(device_of(&stat), stat.stx_ino) {
-            self.note_duplicate();
+            // Which path owns the directory must not depend on scheduling.
+            self.duplicate_dirs.store(true, Ordering::Relaxed);
             return self.absent(parent, slot);
         }
 
         let mut seed = seed_dir(name, named);
         seed.mtime = stat.stx_mtime.tv_sec;
+        self.charge_dir(&mut seed, &stat);
         self.open_node(
             child_fd,
             seed,
             child_path,
-            Some((parent.clone(), slot)),
+            Some((parent.clone(), slot, index)),
             spawner,
         );
     }
@@ -539,7 +571,9 @@ impl Walk<'_> {
             ResolvedEntry::Directory => self.enter_dir(parent, index, slot, spawner),
             ResolvedEntry::File(meta) => {
                 let mut collected = Collected::new(parent.store, 1);
-                collected.file(index, self.finish_file(meta));
+                let mut sightings = Vec::new();
+                collected.file(index, self.finish_file(index, meta, &mut sightings));
+                self.record_shared(&parent.listing, || parent.location(), sightings);
                 self.deliver(parent.clone(), slot, collected.into_outcome());
             }
             ResolvedEntry::ChildUnreadable => self.deliver(
@@ -560,7 +594,7 @@ impl Walk<'_> {
         dirfd: OwnedFd,
         mut seed: Dir,
         path: Option<PathBuf>,
-        parent: Option<(Arc<Node>, usize)>,
+        parent: Option<(Arc<Node>, usize, u32)>,
         spawner: &Spawner<'_, Task>,
     ) {
         if let Some(path) = path.as_deref() {
@@ -573,7 +607,7 @@ impl Walk<'_> {
             return self.publish(parent, seed);
         };
 
-        let depth = parent.as_ref().map_or(0, |(node, _)| node.depth + 1);
+        let depth = parent.as_ref().map_or(0, |(node, _, _)| node.depth + 1);
         let store = self.stores(depth);
         let aggregate_only =
             !store && !self.filters.has_file_filter() && self.options.depth_cap == Some(0);
@@ -616,7 +650,7 @@ impl Walk<'_> {
 
         let total = subdirs.len() + untyped.len() + chunks;
         if total == 0 {
-            self.stat_inline(
+            let sightings = self.stat_inline(
                 &dirfd,
                 &listing,
                 &candidates,
@@ -624,15 +658,28 @@ impl Walk<'_> {
                 store,
                 &mut seed,
             );
+            self.record_shared(
+                &listing,
+                || {
+                    parent
+                        .as_ref()
+                        .map_or_else(Vec::new, |(node, _, entry)| node.child_location(*entry))
+                },
+                sightings,
+            );
             self.progress.add_items(child_count);
             seed.finish(child_count);
             return self.publish(parent, seed);
         }
 
-        let (parent, slot) = parent.unzip();
+        let (parent, slot, entry) = match parent {
+            Some((parent, slot, entry)) => (Some(parent), slot, entry),
+            None => (None, 0, 0),
+        };
         let node = Arc::new(Node {
             parent,
-            slot: slot.unwrap_or(0),
+            slot,
+            entry,
             depth,
             store,
             dirfd,
@@ -649,7 +696,7 @@ impl Walk<'_> {
         if chunks == 0 {
             // SAFETY: no task references this node yet.
             let dir = unsafe { &mut *node.seed.get() };
-            self.stat_inline(
+            let sightings = self.stat_inline(
                 &node.dirfd,
                 &node.listing,
                 &node.candidates,
@@ -657,6 +704,7 @@ impl Walk<'_> {
                 store,
                 dir,
             );
+            self.record_shared(&node.listing, || node.location(), sightings);
         }
 
         let chunk_base = subdirs.len() + untyped.len();
@@ -694,16 +742,17 @@ impl Walk<'_> {
         aggregate_only: bool,
         store: bool,
         dir: &mut Dir,
-    ) {
+    ) -> Vec<Sighting> {
+        let mut sightings = Vec::new();
         let span = inline_span(listing, candidates, aggregate_only);
         for_each_inline(
             listing,
             candidates,
             aggregate_only,
             0..span,
-            |_, entry| match self.resolve_candidate(dirfd, listing, entry) {
+            |index, entry| match self.resolve_candidate(dirfd, listing, entry) {
                 ResolvedEntry::File(meta) => {
-                    let stats = self.finish_file(meta);
+                    let stats = self.finish_file(index, meta, &mut sightings);
                     if store {
                         dir.push_file(listing.name(entry), stats);
                     } else {
@@ -714,23 +763,44 @@ impl Walk<'_> {
                 ResolvedEntry::Directory | ResolvedEntry::Skip => {}
             },
         );
+        sightings
     }
 
     /// Stats one entry chunk.
     fn stat_chunk(&self, node: &Node, start: u32, end: u32) -> Outcome {
         let mut collected = Collected::new(node.store, (end - start) as usize);
+        let mut sightings = Vec::new();
         for_each_inline(
             &node.listing,
             &node.candidates,
             node.aggregate_only,
             start as usize..end as usize,
             |index, entry| match self.resolve_candidate(&node.dirfd, &node.listing, entry) {
-                ResolvedEntry::File(meta) => collected.file(index, self.finish_file(meta)),
+                ResolvedEntry::File(meta) => {
+                    collected.file(index, self.finish_file(index, meta, &mut sightings));
+                }
                 ResolvedEntry::ChildUnreadable => collected.unreadable = true,
                 ResolvedEntry::Directory | ResolvedEntry::Skip => {}
             },
         );
+        self.record_shared(&node.listing, || node.location(), sightings);
         collected.into_outcome()
+    }
+
+    /// Queues names of shared inodes found in the directory at `location`.
+    fn record_shared(
+        &self,
+        listing: &Listing,
+        location: impl FnOnce() -> Vec<u8>,
+        sightings: Vec<Sighting>,
+    ) {
+        if let Some(shared) = &self.shared
+            && !sightings.is_empty()
+        {
+            shared.record(location(), sightings, |index| {
+                listing.bytes(listing.at(index))
+            });
+        }
     }
 
     /// Reports an empty result slot.
@@ -747,9 +817,9 @@ impl Walk<'_> {
     }
 
     /// Publishes a finished directory to its parent, or as the scan result.
-    fn publish(&self, parent: Option<(Arc<Node>, usize)>, dir: Dir) {
+    fn publish(&self, parent: Option<(Arc<Node>, usize, u32)>, dir: Dir) {
         match parent {
-            Some((parent, slot)) => {
+            Some((parent, slot, _)) => {
                 let outcome = Outcome::subtree(dir, parent.store);
                 self.deliver(parent, slot, outcome);
             }
@@ -848,6 +918,8 @@ impl Walk<'_> {
                 // Directory symlinks are measured as links, never followed.
                 Ok(target) if file_type(&target) == FileType::Directory => lstat,
                 Ok(target) => target,
+                // A dangling link still exists and occupies its own space.
+                Err(ResolvedEntry::Skip) => lstat,
                 Err(resolved) => return resolved,
             }
         } else {
@@ -889,18 +961,59 @@ impl Walk<'_> {
         })
     }
 
-    /// Charges each hard-linked inode once and records progress.
-    fn finish_file(&self, mut meta: FileMeta) -> FileStats {
-        if meta.deduplicate && !self.links.insert(meta.device, meta.inode) {
-            // Summaries do not depend on which name owns the inode.
-            if self.options.depth_cap != Some(0) {
-                self.note_duplicate();
+    /// Charges each shared inode once and records progress.
+    fn finish_file(
+        &self,
+        index: u32,
+        mut meta: FileMeta,
+        sightings: &mut Vec<Sighting>,
+    ) -> FileStats {
+        if meta.deduplicate {
+            let owned = meta.stats;
+            if !self.links.insert(meta.device, meta.inode) {
+                meta.stats = owned.with_flag(Flag::HardLink);
+                meta.stats.counted = false;
             }
-            meta.stats = meta.stats.with_flag(Flag::HardLink);
-            meta.stats.counted = false;
+            if self.shared.is_some() {
+                sightings.push(Sighting {
+                    device: meta.device,
+                    inode: meta.inode,
+                    entry: index,
+                    charged: meta.stats.counted,
+                    owned,
+                });
+            }
         }
-        self.progress.add_usage(meta.stats);
+        if meta.stats.counted {
+            self.progress.add_usage(meta.stats.usage);
+        }
         meta.stats
+    }
+}
+
+impl Node {
+    /// Path of this directory below the scan root, each component NUL-terminated.
+    fn location(&self) -> Vec<u8> {
+        match &self.parent {
+            Some(parent) => parent.child_location(self.entry),
+            None => Vec::new(),
+        }
+    }
+
+    /// Location of the subdirectory listed at `entry`.
+    fn child_location(&self, entry: u32) -> Vec<u8> {
+        let mut names = vec![self.listing.bytes(self.listing.at(entry))];
+        let mut node = self;
+        while let Some(parent) = &node.parent {
+            names.push(parent.listing.bytes(parent.listing.at(node.entry)));
+            node = parent;
+        }
+        let mut location = Vec::with_capacity(names.iter().map(|name| name.len() + 1).sum());
+        for name in names.into_iter().rev() {
+            location.extend_from_slice(name);
+            location.push(0);
+        }
+        location
     }
 }
 
@@ -964,6 +1077,13 @@ fn stat_dir(dirfd: &OwnedFd) -> io::Result<Statx> {
     .map_err(Into::into)
 }
 
+/// Allocated size, unless the filesystem reports an impossible block count.
+fn allocated_bytes(stat: &Statx) -> Option<i64> {
+    i64::try_from(stat.stx_blocks)
+        .ok()
+        .and_then(|blocks| blocks.checked_mul(BLOCK_SIZE))
+}
+
 fn file_type(stat: &Statx) -> FileType {
     FileType::from_raw_mode(stat.stx_mode.into())
 }
@@ -976,10 +1096,7 @@ fn file_sizes(dirfd: &OwnedFd, name: &CStr, stat: &Statx) -> io::Result<(i64, i6
         )
     };
     let size = i64::try_from(stat.stx_size).map_err(|_| invalid())?;
-    let usage = i64::try_from(stat.stx_blocks)
-        .ok()
-        .and_then(|blocks| blocks.checked_mul(BLOCK_SIZE))
-        .ok_or_else(invalid)?;
+    let usage = allocated_bytes(stat).ok_or_else(invalid)?;
 
     // Allocation can exceed length (preallocation), but not filesystem capacity.
     // Avoid extra syscalls for ordinary files, including allocation rounding.
@@ -1206,6 +1323,23 @@ mod tests {
         assert_eq!(progress.usage(), dir.usage);
     }
 
+    /// Space allocated to a directory itself.
+    fn own_blocks(path: &Path) -> i64 {
+        std::os::unix::fs::MetadataExt::blocks(&fs::metadata(path).unwrap()) as i64 * BLOCK_SIZE
+    }
+
+    /// Every entry with its accounting, in a comparable order.
+    fn flatten(dir: &Dir, path: &Path, out: &mut Vec<(PathBuf, i64, i64, i64, Flag)>) {
+        for entry in dir.entries() {
+            let path = path.join(entry.fs_name);
+            if let Some(child) = entry.dir {
+                flatten(child, &path, out);
+            }
+            out.push((path, entry.size, entry.usage, entry.items, entry.flag));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
     fn child<'a>(dir: &'a Dir, name: &str) -> crate::tree::Entry<'a> {
         dir.entries()
             .find(|e| e.name == name)
@@ -1254,7 +1388,7 @@ mod tests {
         );
 
         assert_eq!(dir.size, 4096, "counted once, not twice");
-        assert_eq!(dir.usage, first.usage);
+        assert_eq!(dir.usage, first.usage + own_blocks(root.path()));
         assert_eq!(dir.items, 3, "both names are still items");
     }
 
@@ -1430,11 +1564,100 @@ mod tests {
             let dir = scan_with(root.path(), &Filters::default(), Options::default(), true);
             let owner = dir
                 .entries()
-                .filter(|entry| entry.usage > 0)
+                .filter(|entry| entry.size >= 4096)
                 .map(|entry| entry.name)
                 .collect::<Vec<_>>();
             assert_eq!(owner, ["d1"]);
         }
+    }
+
+    #[test]
+    fn parallel_scans_with_shared_inodes_match_a_sequential_scan() {
+        let root = TempDir::new().unwrap();
+        let mut directories = vec![root.path().to_path_buf()];
+        for name in ["b", "b/x", "b/x/deep", "a", "a!", "a/z", "c", "c/a"] {
+            fs::create_dir(root.path().join(name)).unwrap();
+            directories.push(root.path().join(name));
+        }
+        // Every file has names in several directories, at different depths.
+        for file in 0..60usize {
+            let source = directories[file % directories.len()].join(format!("source{file}"));
+            fs::write(&source, vec![1u8; 100 + file * 97]).unwrap();
+            for link in 1..=file % 4 {
+                let directory = &directories[(file * 5 + link * 7) % directories.len()];
+                fs::hard_link(&source, directory.join(format!("{link}-link{file}"))).unwrap();
+            }
+        }
+        unix_fs::symlink("../source0", root.path().join("a/followed")).unwrap();
+
+        for follow_symlinks in [false, true] {
+            for depth_cap in [None, Some(0), Some(1), Some(2)] {
+                let options = Options {
+                    depth_cap,
+                    follow_symlinks,
+                    ..Options::default()
+                };
+                let listed = |parallel| {
+                    let dir = scan_with(root.path(), &Filters::default(), options, parallel);
+                    let mut entries = Vec::new();
+                    flatten(&dir, Path::new(""), &mut entries);
+                    (dir.size, dir.usage, dir.items, entries)
+                };
+                let sequential = listed(false);
+                for _ in 0..20 {
+                    assert_eq!(listed(true), sequential);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn directories_charge_their_own_blocks_unless_files_are_selected() {
+        let root = TempDir::new().unwrap();
+        fs::create_dir(root.path().join("sub")).unwrap();
+        fs::write(root.path().join("sub/file.txt"), vec![1u8; 4096]).unwrap();
+        let own = own_blocks(root.path()) + own_blocks(&root.path().join("sub"));
+
+        let mut typed = Filters::default();
+        typed.types(Some(crate::filter::TypeFilter::Only(vec!["txt".into()])));
+        for parallel in [false, true] {
+            let all = scan_with(
+                root.path(),
+                &Filters::default(),
+                Options::default(),
+                parallel,
+            );
+            let selected = scan_with(root.path(), &typed, Options::default(), parallel);
+            assert_eq!(all.usage, selected.usage + own);
+            assert_eq!(all.size, selected.size);
+        }
+    }
+
+    #[test]
+    fn a_symlinked_scan_root_is_resolved() {
+        let root = TempDir::new().unwrap();
+        fs::create_dir(root.path().join("target")).unwrap();
+        fs::write(root.path().join("target/file"), vec![0u8; 1024]).unwrap();
+        unix_fs::symlink("target", root.path().join("link")).unwrap();
+
+        let dir = scan(
+            &root.path().join("link"),
+            &Filters::default(),
+            Options::default(),
+        );
+        assert_eq!(dir.size, 1024);
+    }
+
+    #[test]
+    fn dangling_symlinks_remain_visible_when_following() {
+        let root = TempDir::new().unwrap();
+        unix_fs::symlink("missing", root.path().join("dangling")).unwrap();
+        let options = Options {
+            follow_symlinks: true,
+            ..Options::default()
+        };
+        let dir = scan(root.path(), &Filters::default(), options);
+        assert_eq!(child(&dir, "dangling").flag, Flag::NotRegular);
     }
 
     #[test]
@@ -1477,7 +1700,7 @@ mod tests {
         let empty = child(&dir, "empty");
         assert_eq!(empty.flag, Flag::Empty);
         assert_eq!(empty.items, 1);
-        assert_eq!(empty.usage, 0);
+        assert_eq!(empty.usage, own_blocks(&root.path().join("empty")));
         assert_eq!(empty.size, crate::tree::EMPTY_DIR_SIZE);
     }
 

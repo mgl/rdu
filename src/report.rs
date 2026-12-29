@@ -1,13 +1,14 @@
 //! JSON export and import for scanned trees.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path};
 
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::tree::{Dir, FileStats, Flag};
+use crate::tree::{Dir, FileStats, Flag, MAX_DEPTH};
 
 /// Optional fields emitted by an export.
 #[derive(Debug, Clone, Copy)]
@@ -150,7 +151,12 @@ fn write_name<W: Write>(writer: &mut W, name: &OsStr) -> io::Result<()> {
 
 /// Reads a tree back from an exported document.
 pub fn import<R: Read>(reader: R) -> io::Result<Dir> {
-    let document: Value = serde_json::from_reader(reader)?;
+    // The reader enforces a limit suited to directory trees instead.
+    let mut deserializer =
+        serde_json::Deserializer::from_reader(BufReader::new(DepthLimited::new(reader)));
+    deserializer.disable_recursion_limit();
+    let document = Value::deserialize(&mut deserializer)?;
+    deserializer.end()?;
     let envelope = document
         .as_array()
         .filter(|items| items.len() >= 4)
@@ -160,6 +166,58 @@ pub fn import<R: Read>(reader: R) -> io::Result<Dir> {
         .ok_or_else(|| bad_data("the fourth envelope element is not a directory array"))?;
 
     read_dir(tree, false)
+}
+
+/// Fails once JSON nesting exceeds what [`MAX_DEPTH`] directories need.
+struct DepthLimited<R> {
+    inner: R,
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+}
+
+impl<R> DepthLimited<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            depth: 0,
+            in_string: false,
+            escaped: false,
+        }
+    }
+}
+
+impl<R: Read> Read for DepthLimited<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        // The envelope, an entry's attributes, and its raw name bytes.
+        const EXTRA_LEVELS: usize = 3;
+
+        let count = self.inner.read(buffer)?;
+        for &byte in &buffer[..count] {
+            if self.escaped {
+                self.escaped = false;
+            } else if self.in_string {
+                match byte {
+                    b'\\' => self.escaped = true,
+                    b'"' => self.in_string = false,
+                    _ => {}
+                }
+            } else {
+                match byte {
+                    b'"' => self.in_string = true,
+                    b'[' | b'{' => self.depth += 1,
+                    b']' | b'}' => self.depth = self.depth.saturating_sub(1),
+                    _ => {}
+                }
+                if self.depth > MAX_DEPTH + EXTRA_LEVELS {
+                    return Err(bad_data(&format!(
+                        "the report nests more than {MAX_DEPTH} directories"
+                    )));
+                }
+            }
+        }
+        Ok(count)
+    }
 }
 
 fn read_dir(items: &[Value], child: bool) -> io::Result<Dir> {
@@ -490,6 +548,40 @@ mod tests {
         let restored = import(buffer.as_slice()).unwrap();
         let entry = restored.entries().next().unwrap();
         assert_eq!(entry.fs_name.as_bytes(), b"bad\xff");
+    }
+
+    /// Runs on a stack like the one `main` provides.
+    fn with_tree_stack(test: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(crate::TREE_STACK)
+            .spawn(test)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn deep_trees_survive_up_to_the_depth_limit() {
+        with_tree_stack(|| {
+            let nested = |levels: usize| {
+                let mut dir = Dir::new("d");
+                dir.push_file("[\"{\\", FileStats::plain(1, 1, 1));
+                for _ in 1..levels {
+                    let mut parent = Dir::new("d");
+                    parent.push_dir(dir);
+                    dir = parent;
+                }
+                let mut buffer = Vec::new();
+                export(&dir, &mut buffer, Attributes::default(), "t", 0).unwrap();
+                (dir.items, import(buffer.as_slice()))
+            };
+            let (items, restored) = nested(MAX_DEPTH);
+            assert_eq!(restored.unwrap().items, items);
+            let Err(error) = nested(MAX_DEPTH + 10).1 else {
+                panic!("the report is too deep");
+            };
+            assert!(error.to_string().contains("nests more than"), "{error}");
+        });
     }
 
     #[test]
