@@ -811,6 +811,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "rustix",
+ "serde",
  "serde_json",
  "smallvec",
  "tempfile",

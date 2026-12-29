@@ -20,7 +20,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Statx, StatxFlags};
 use smallvec::SmallVec;
 
 use crate::filter::Filters;
-use crate::tree::{Dir, FileStats, Flag, Summary};
+use crate::tree::{Dir, FileStats, Flag, MAX_DEPTH, Summary};
 
 use links::{SharedFiles, Sighting};
 use pool::Spawner;
@@ -521,6 +521,9 @@ impl Walk<'_> {
         }
 
         let named = parent.store;
+        if parent.depth as usize + 2 > MAX_DEPTH {
+            return self.unreadable(parent, slot, name, named);
+        }
         let child_fd = match open_dir(parent.dirfd.as_fd(), parent.listing.c_name(entry), false) {
             Ok(fd) => fd,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {

@@ -154,6 +154,38 @@ pub fn parse_duration(input: &str) -> Result<i64, String> {
     Ok(total)
 }
 
+/// Splits a comma-separated list of regular expressions.
+///
+/// Commas that are escaped or inside brackets are part of a pattern.
+pub fn split_patterns(list: &str) -> Vec<&str> {
+    let mut patterns = Vec::new();
+    let mut start = 0;
+    let mut nesting = 0usize;
+    let mut in_class = false;
+    let mut escaped = false;
+    for (index, ch) in list.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            _ if in_class => {}
+            '(' | '{' => nesting += 1,
+            ')' | '}' => nesting = nesting.saturating_sub(1),
+            ',' if nesting == 0 => {
+                patterns.push(&list[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    patterns.push(&list[start..]);
+    patterns
+}
+
 /// The complete set of inclusion rules for one scan.
 #[derive(Debug, Default)]
 pub struct Filters {
@@ -293,6 +325,22 @@ fn is_hidden(name: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pattern_lists_split_only_on_top_level_commas() {
+        for (list, expected) in [
+            ("a,b", vec!["a", "b"]),
+            (
+                ".*/cache[0-9]{1,3},.*/tmp",
+                vec![".*/cache[0-9]{1,3}", ".*/tmp"],
+            ),
+            ("(a,b|c),[x,(],d", vec!["(a,b|c)", "[x,(]", "d"]),
+            (r"a\,b,c", vec![r"a\,b", "c"]),
+            ("one", vec!["one"]),
+        ] {
+            assert_eq!(split_patterns(list), expected, "{list}");
+        }
+    }
 
     #[test]
     fn durations_accept_compound_and_reject_nonsense() {

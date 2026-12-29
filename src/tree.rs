@@ -10,6 +10,12 @@ use std::sync::Arc;
 /// Apparent size charged to a directory with no counted children.
 pub const EMPTY_DIR_SIZE: i64 = 512;
 
+/// Most directory levels in a tree, including the root.
+///
+/// Rendering, exporting and freeing a tree recurse once per level, so the depth
+/// must be bounded.
+pub const MAX_DEPTH: usize = 16_384;
+
 /// Per-item status shown in the leftmost output column.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Flag {
