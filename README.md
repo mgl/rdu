@@ -61,7 +61,7 @@ The [quick start](https://mgl.github.io/rdu/quick-start/) covers the rest.
 ## Performance
 
 The [benchmarks](https://mgl.github.io/rdu/benchmarks/) compare rdu with `du`,
-`diskus`, `dua`, `dust`, `gdu`, `ncdu` and `pdu` on trees of up to a million files.
+`diskus`, `dua`, `dust`, `gdu` and `pdu` on trees of up to a million files.
 You can reproduce them with the scripts in this repository.
 
 ## Contributing
