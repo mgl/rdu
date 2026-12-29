@@ -1,6 +1,6 @@
 ---
 title: Benchmarks
-description: Scan times of rdu and seven other disk usage tools, and how to reproduce them.
+description: Scan times of rdu and other disk usage tools, and how to reproduce them.
 ---
 
 import Benchmark from "../../components/Benchmark.astro";
@@ -13,20 +13,22 @@ on the hardware, the filesystem, the directory layout and the cache.
 
 <Benchmark cache="warm" />
 
-Hyperfine flagged a slow first measured run for `dua` on `flat-1m`; it remains
-included in the mean.
+rdu is measured before its next release, in the build for musl that releases
+use. The Linux tree is the source package of Ubuntu 24.04. `ncdu` was not
+available on this machine.
 
 ## Cold cache
 
 The page cache is dropped before each run. These results are older than the warm
-ones, and were not measured again since.
+ones, and come from another machine with earlier versions of the tools.
 
 <Benchmark cache="cold" />
 
 ## Reproduce
 
-Run the warm-cache suite from a clone of the repository. Skip the first command if
-the fixtures already exist. Hyperfine 2.0 requires an explicit shell for the scripts' redirections:
+Run the warm-cache suite from a clone of the repository, with the source of Linux
+7.2.2 in `test-data/linux-7.2.2`. Skip the first command if the fixtures already
+exist. Hyperfine 2.0 requires an explicit shell for the scripts' redirections:
 
 ```sh
 ./scripts/make-fixtures.sh
