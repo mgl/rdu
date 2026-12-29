@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -17,8 +18,11 @@ env:
   # The commit to compare with: the PR's base, or main before the push.
   BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
 
-# Branch pushes run `check` and `benchmark` only; the other jobs run on pull
-# requests and main.
+defaults:
+  run:
+    # Unlike the default shell, this sets pipefail, so `gate | tee` can fail.
+    shell: bash
+
 jobs:
   check:
     runs-on: ubuntu-26.04
@@ -63,7 +67,6 @@ jobs:
         run: ./scripts/bench.sh --runs 3 --warmups 1 .
 
   static-analysis:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
@@ -84,7 +87,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   codeql:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
@@ -114,7 +116,6 @@ jobs:
           test ! -s findings
 
   coverage:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -152,7 +153,6 @@ jobs:
       shards: "[0, 1, 2, 3]"
 
   performance:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -177,7 +177,6 @@ jobs:
             tee -a "$GITHUB_STEP_SUMMARY"
 
   leaks:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
@@ -190,7 +189,6 @@ jobs:
         run: python3 scripts/ci/leaks.py target/debug/rdu
 
   sanitizers:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     strategy:
       fail-fast: false
       matrix:
