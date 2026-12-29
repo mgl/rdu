@@ -78,7 +78,9 @@ jobs:
           smoke/rdu --version
           smoke/rdu --help
           smoke/rdu -n -s smoke
-          if readelf -l smoke/rdu | grep -q INTERP; then
+          # Read everything first: grep -q can close a pipe early and hide a match.
+          headers="$(readelf -l smoke/rdu)"
+          if grep -q INTERP <<< "$headers"; then
             echo "::error::Release binary requires a dynamic loader"
             exit 1
           fi
