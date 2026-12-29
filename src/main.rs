@@ -24,6 +24,11 @@ use format::{SizeFormat, escape_name, format_number, format_size};
 use output::Printer;
 use scan::{Options, Progress};
 
+/// The allocator of musl, used by the released binaries, serializes the workers.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 type Fallible = Result<(), Box<dyn Error>>;
 
 #[derive(Parser, Debug)]

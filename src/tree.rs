@@ -235,6 +235,12 @@ impl Dir {
         }
     }
 
+    /// Makes room for files whose names take `bytes` in total.
+    pub fn reserve_files(&mut self, count: usize, bytes: usize) {
+        self.files.reserve_exact(count);
+        self.names.reserve_exact(bytes);
+    }
+
     /// Adds a file to the totals and keeps it for display.
     pub fn push_file(&mut self, name: impl AsRef<OsStr>, stats: Stats) {
         self.stats.add(&stats);
@@ -359,12 +365,46 @@ fn compare(a: &Entry<'_>, b: &Entry<'_>, by: SortBy) -> Ordering {
         SortBy::Mtime => a.stats.mtime.cmp(&b.stats.mtime),
         SortBy::Name => Ordering::Equal,
     };
-    primary.then_with(|| natord::compare(&a.name, &b.name))
+    primary.then_with(|| natural_order(&a.name, &b.name))
+}
+
+/// Orders names like `natord::compare`, without decoding their common beginning.
+///
+/// A number or a run of spaces must be compared whole, so the shared part ends
+/// at an ASCII character that belongs to neither.
+fn natural_order(a: &str, b: &str) -> Ordering {
+    let common = a.bytes().zip(b.bytes()).take_while(|(a, b)| a == b).count();
+    let start = a.as_bytes()[..common]
+        .iter()
+        .rposition(|byte| byte.is_ascii_graphic() && !byte.is_ascii_digit())
+        .unwrap_or(0);
+    natord::compare(&a[start..], &b[start..])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn natural_order_agrees_with_natord() {
+        // Every name of up to four of these characters.
+        let mut names = vec![String::new()];
+        let mut start = 0;
+        for _ in 0..4 {
+            let end = names.len();
+            for index in start..end {
+                for ch in ['a', '0', '1', ' ', 'é'] {
+                    names.push(format!("{}{ch}", names[index]));
+                }
+            }
+            start = end;
+        }
+        for a in &names {
+            for b in &names {
+                assert_eq!(natural_order(a, b), natord::compare(a, b), "{a:?} {b:?}");
+            }
+        }
+    }
 
     #[test]
     fn display_helpers_select_the_same_size_and_order() {

@@ -505,6 +505,13 @@ impl<'a> Walk<'a> {
     /// Measures some of a directory's files into `dir`.
     fn stat_files(&self, open: &Open, files: &[u32], dir: &mut Dir) {
         let store = self.stores(open.depth);
+        if store {
+            let bytes = files
+                .iter()
+                .map(|&f| open.listing.name(f).to_bytes().len())
+                .sum();
+            dir.reserve_files(files.len(), bytes);
+        }
         let mut sightings = Vec::new();
         for &file in files {
             let name = open.listing.name(file);
