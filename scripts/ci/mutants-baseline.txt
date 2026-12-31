@@ -12,42 +12,39 @@ src/delete.rs: replace | with & in open_dir
 src/filter.rs: delete ! in normalize_path
 src/filter.rs: replace Filters::needs_path -> bool with true
 src/format.rs: replace + with * in scale
-src/main.rs: delete ! in report_progress
 src/main.rs: delete ! in run
 src/main.rs: replace + with *
 src/main.rs: replace + with -
-src/main.rs: replace += with *= in report_progress
-src/main.rs: replace += with -= in report_progress
 src/main.rs: replace < with <= in raise_open_file_limit
 src/main.rs: replace < with == in raise_open_file_limit
 src/main.rs: replace < with > in raise_open_file_limit
 src/main.rs: replace raise_open_file_limit with ()
-src/main.rs: replace report_progress with ()
 src/output.rs: replace > with >= in visit
+src/progress.rs: delete ! in report_progress
+src/progress.rs: replace += with *= in report_progress
+src/progress.rs: replace += with -= in report_progress
+src/progress.rs: replace report_progress with ()
+src/scan/inode.rs: replace * with +
+src/scan/inode.rs: replace * with + in file_sizes
+src/scan/inode.rs: replace * with + in file_sizes
+src/scan/inode.rs: replace * with / in file_sizes
+src/scan/inode.rs: replace == with != in file_sizes
+src/scan/inode.rs: replace > with >= in file_sizes
+src/scan/inode.rs: replace > with >= in file_sizes
+src/scan/inode.rs: replace | with & in file_sizes
+src/scan/inode.rs: replace | with & in open_dir
+src/scan/inode.rs: replace | with & in open_dir
+src/scan/inode.rs: replace |= with &= in file_sizes
+src/scan/inode.rs: replace |= with &= in open_dir
 src/scan/mod.rs: replace && with || in Walk<'a>::read
 src/scan/mod.rs: replace && with || in Walk<'a>::read
 src/scan/mod.rs: replace && with || in run
 src/scan/mod.rs: replace && with || in run_once
-src/scan/mod.rs: replace * with +
-src/scan/mod.rs: replace * with + in file_sizes
-src/scan/mod.rs: replace * with + in file_sizes
-src/scan/mod.rs: replace * with / in file_sizes
-src/scan/mod.rs: replace == with != in file_sizes
 src/scan/mod.rs: replace > with < in run
 src/scan/mod.rs: replace > with == in run
 src/scan/mod.rs: replace > with >= in Walk<'a>::stat_file
-src/scan/mod.rs: replace > with >= in file_sizes
-src/scan/mod.rs: replace > with >= in file_sizes
 src/scan/mod.rs: replace > with >= in run
 src/scan/mod.rs: replace >= with < in Walk<'a>::read
-src/scan/mod.rs: replace Progress::current_dir -> PathBuf with Default::default()
-src/scan/mod.rs: replace Progress::enter with ()
-src/scan/mod.rs: replace Progress::reset with ()
-src/scan/mod.rs: replace | with & in file_sizes
-src/scan/mod.rs: replace | with & in open_dir
-src/scan/mod.rs: replace | with & in open_dir
-src/scan/mod.rs: replace |= with &= in file_sizes
-src/scan/mod.rs: replace |= with &= in open_dir
 src/scan/pool.rs: delete ! in Pool<T>::has_work
 src/scan/pool.rs: delete ! in Pool<T>::has_work
 src/scan/pool.rs: delete ! in Pool<T>::park
@@ -69,6 +66,9 @@ src/scan/pool.rs: replace Pool<T>::wake_all with ()
 src/scan/pool.rs: replace Pool<T>::wake_one with ()
 src/scan/pool.rs: replace || with && in Pool<T>::has_work
 src/scan/pool.rs: replace || with && in Pool<T>::maybe_grow
+src/scan/progress.rs: replace Progress::current_dir -> PathBuf with Default::default()
+src/scan/progress.rs: replace Progress::enter with ()
+src/scan/progress.rs: replace Progress::reset with ()
 src/tree.rs: replace Dir::reserve_files with ()
 src/tree.rs: replace Flag::as_char -> char with Default::default()
 src/tui.rs: delete match arm KeyCode::Backspace in Model::confirm_key

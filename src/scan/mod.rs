@@ -1,59 +1,39 @@
 //! Parallel filesystem traversal using directory-relative `statx` calls,
 //! work stealing, and continuation-based completion.
 
+mod inode;
 mod links;
+mod listing;
 mod pool;
+mod progress;
 
-use std::cell::RefCell;
 use std::ffi::{CStr, OsStr};
 use std::io;
-use std::mem::MaybeUninit;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rustc_hash::FxHashSet;
-use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Statx, StatxFlags};
-use smallvec::SmallVec;
+use rustix::fd::OwnedFd;
+use rustix::fs::{AtFlags, FileType, Statx};
 
 use crate::filter::Filters;
 use crate::tree::{Dir, Flag, MAX_DEPTH, Stats};
 
+use inode::{
+    Identity, IdentitySet, allocated_bytes, file_sizes, file_type, identity, is_dir, open_dir,
+    stat_at, stat_dir,
+};
 use links::{SharedFiles, Sighting};
+use listing::{Listing, os_str, read_listing};
 use pool::Spawner;
 
-/// `stat(2)` reports disk usage in 512-byte units.
-const BLOCK_SIZE: i64 = 512;
-
-/// Fields requested from `statx`.
-const STATX_MASK: StatxFlags = StatxFlags::SIZE
-    .union(StatxFlags::BLOCKS)
-    .union(StatxFlags::MTIME)
-    .union(StatxFlags::NLINK)
-    .union(StatxFlags::INO)
-    .union(StatxFlags::TYPE);
-
-/// Fields needed for directory traversal.
-const DIR_STATX_MASK: StatxFlags = StatxFlags::MTIME
-    .union(StatxFlags::INO)
-    .union(StatxFlags::BLOCKS);
+pub use progress::Progress;
 
 /// Entry count above which `statx` work is split.
 const STAT_PARALLEL_THRESHOLD: usize = 128;
 
 /// Entries per parallel `statx` task.
 const STAT_CHUNK: usize = 512;
-
-/// Buffer size for `getdents64`.
-const DENTS_BUFFER: usize = 32 * 1024;
-
-thread_local! {
-    /// Per-worker `getdents64` buffer.
-    static DENTS: RefCell<Box<[MaybeUninit<u8>]>> =
-        RefCell::new(Box::new([MaybeUninit::uninit(); DENTS_BUFFER]));
-}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
@@ -63,129 +43,6 @@ pub struct Options {
     pub follow_symlinks: bool,
     /// Stay on the filesystem the scan started on.
     pub one_filesystem: bool,
-}
-
-/// Live counters for the progress line, updated by every worker.
-#[derive(Debug)]
-pub struct Progress {
-    pub items: AtomicI64,
-    pub usage: AtomicI64,
-    current: Mutex<PathBuf>,
-    enabled: bool,
-}
-
-impl Progress {
-    pub fn new(enabled: bool) -> Self {
-        Self {
-            items: AtomicI64::default(),
-            usage: AtomicI64::default(),
-            current: Mutex::default(),
-            enabled,
-        }
-    }
-
-    pub fn items(&self) -> i64 {
-        self.items.load(Ordering::Relaxed)
-    }
-
-    pub fn usage(&self) -> i64 {
-        self.usage.load(Ordering::Relaxed)
-    }
-
-    pub fn current_dir(&self) -> PathBuf {
-        self.current.lock().expect("progress mutex").clone()
-    }
-
-    fn enter(&self, path: &Path) {
-        if self.enabled {
-            *self.current.lock().expect("progress mutex") = path.to_path_buf();
-        }
-    }
-
-    fn add_items(&self, count: usize) {
-        if self.enabled {
-            self.items.fetch_add(count as i64, Ordering::Relaxed);
-        }
-    }
-
-    fn add_usage(&self, usage: i64) {
-        if self.enabled {
-            self.usage.fetch_add(usage, Ordering::Relaxed);
-        }
-    }
-
-    fn reset(&self) {
-        self.items.store(0, Ordering::Relaxed);
-        self.usage.store(0, Ordering::Relaxed);
-    }
-}
-
-impl Default for Progress {
-    fn default() -> Self {
-        Self::new(false)
-    }
-}
-
-/// Device and inode numbers, which identify a file whatever its name.
-type Identity = (u64, u64);
-
-/// Sharded set of files shared between workers.
-#[derive(Debug)]
-struct IdentitySet([Mutex<FxHashSet<Identity>>; 64]);
-
-impl IdentitySet {
-    fn new() -> Self {
-        Self(std::array::from_fn(|_| Mutex::default()))
-    }
-
-    /// Records the file and reports whether it was newly inserted.
-    fn insert(&self, identity: Identity) -> bool {
-        let shard = &self.0[identity.1 as usize % self.0.len()];
-        shard.lock().expect("identity shard").insert(identity)
-    }
-}
-
-/// A subdirectory name in a [`Listing`].
-#[derive(Clone, Copy)]
-struct Subdir {
-    name: u32,
-    /// The filesystem did not say what this entry is, so it may be a file.
-    untyped: bool,
-}
-
-/// A directory's entries. Names are offsets into a single allocation, where
-/// each ends with NUL.
-#[derive(Default)]
-struct Listing {
-    names: SmallVec<u8, 64>,
-    /// Entries to `statx`.
-    files: SmallVec<u32, 16>,
-    subdirs: SmallVec<Subdir, 8>,
-    /// Entries on disk, including those a filter left out.
-    count: usize,
-}
-
-impl Listing {
-    fn name(&self, start: u32) -> &CStr {
-        name_at(&self.names, start)
-    }
-
-    /// Puts entries in the order that decides who owns a shared inode.
-    fn sort(&mut self) {
-        let names = &self.names;
-        self.files
-            .sort_unstable_by_key(|&file| name_at(names, file));
-        self.subdirs
-            .sort_unstable_by_key(|subdir| name_at(names, subdir.name));
-    }
-}
-
-fn name_at(names: &[u8], start: u32) -> &CStr {
-    CStr::from_bytes_until_nul(&names[start as usize..]).expect("names end with NUL")
-}
-
-fn os_str(name: &CStr) -> &OsStr {
-    OsStr::from_bytes(name.to_bytes())
 }
 
 /// A directory being read.
@@ -661,107 +518,10 @@ fn unreadable(mut dir: Dir) -> Dir {
     dir
 }
 
-fn stat_dir(dirfd: &OwnedFd) -> io::Result<Statx> {
-    let flags = AtFlags::EMPTY_PATH | AtFlags::STATX_DONT_SYNC;
-    Ok(rustix::fs::statx(dirfd, "", flags, DIR_STATX_MASK)?)
-}
-
-fn stat_at(dirfd: &OwnedFd, name: &CStr, flags: AtFlags) -> io::Result<Statx> {
-    let flags = flags | AtFlags::STATX_DONT_SYNC;
-    Ok(rustix::fs::statx(dirfd, name, flags, STATX_MASK)?)
-}
-
-fn is_dir(dirfd: &OwnedFd, name: &CStr) -> bool {
-    stat_at(dirfd, name, AtFlags::SYMLINK_NOFOLLOW)
-        .is_ok_and(|stat| file_type(&stat) == FileType::Directory)
-}
-
-/// Allocated size, unless the filesystem reports an impossible block count.
-fn allocated_bytes(stat: &Statx) -> Option<i64> {
-    i64::try_from(stat.stx_blocks)
-        .ok()
-        .and_then(|blocks| blocks.checked_mul(BLOCK_SIZE))
-}
-
-fn file_type(stat: &Statx) -> FileType {
-    FileType::from_raw_mode(stat.stx_mode.into())
-}
-
-fn file_sizes(dirfd: &OwnedFd, name: &CStr, stat: &Statx) -> io::Result<(i64, i64)> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid file size or block count",
-        )
-    };
-    let size = i64::try_from(stat.stx_size).map_err(|_| invalid())?;
-    let usage = allocated_bytes(stat).ok_or_else(invalid)?;
-
-    // Allocation can exceed length (preallocation), but not filesystem capacity.
-    // Avoid extra syscalls for ordinary files, including allocation rounding.
-    if usage > size.saturating_add(i64::from(stat.stx_blksize)) {
-        let mut flags = OFlags::PATH | OFlags::CLOEXEC;
-        if file_type(stat) == FileType::Symlink {
-            flags |= OFlags::NOFOLLOW;
-        }
-        let fd = rustix::fs::openat(dirfd, name, flags, Mode::empty())?;
-        let fs = rustix::fs::fstatvfs(&fd)?;
-        let capacity = u128::from(fs.f_blocks) * u128::from(fs.f_frsize);
-        if u128::from(stat.stx_blocks) * BLOCK_SIZE as u128 > capacity {
-            return Err(invalid());
-        }
-    }
-    Ok((size, usage))
-}
-
-fn open_dir(
-    at: impl AsFd,
-    path: impl rustix::path::Arg,
-    follow_symlinks: bool,
-) -> io::Result<OwnedFd> {
-    let mut flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    if !follow_symlinks {
-        flags |= OFlags::NOFOLLOW;
-    }
-    Ok(rustix::fs::openat(at, path, flags, Mode::empty())?)
-}
-
-/// Lists a directory, leaving out files whose names are filtered.
-fn read_listing(dirfd: &OwnedFd, filters: &Filters) -> io::Result<Listing> {
-    DENTS.with_borrow_mut(|buffer| {
-        let mut raw = RawDir::new(dirfd, buffer);
-        let mut listing = Listing::default();
-        while let Some(entry) = raw.next() {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name == c"." || name == c".." {
-                continue;
-            }
-            listing.count += 1;
-            let start = listing.names.len() as u32;
-            match entry.file_type() {
-                kind @ (FileType::Directory | FileType::Unknown) => listing.subdirs.push(Subdir {
-                    name: start,
-                    untyped: kind == FileType::Unknown,
-                }),
-                _ if filters.skip_file(os_str(name)) => continue,
-                _ => listing.files.push(start),
-            }
-            listing
-                .names
-                .extend_from_slice_copy(name.to_bytes_with_nul());
-        }
-        Ok(listing)
-    })
-}
-
-fn identity(stat: &Statx) -> Identity {
-    let device = rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor);
-    (device, stat.stx_ino)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::inode::BLOCK_SIZE;
+    use super::listing::Subdir;
     use super::*;
     use std::ffi::OsString;
     use std::fs;
@@ -769,50 +529,6 @@ mod tests {
     use std::os::unix::fs as unix_fs;
 
     use tempfile::TempDir;
-
-    #[test]
-    fn invalid_file_sizes_are_rejected_before_accounting() {
-        let root = TempDir::new().unwrap();
-        fs::write(root.path().join("file"), []).unwrap();
-        let dirfd = open_dir(rustix::fs::CWD, root.path(), false).unwrap();
-        let mut stat =
-            rustix::fs::statx(&dirfd, c"file", AtFlags::SYMLINK_NOFOLLOW, STATX_MASK).unwrap();
-
-        for (size, blocks) in [
-            (206, 11_604_454_968_571_810),
-            (288, 11_604_454_968_571_810),
-            (0, i64::MAX as u64 / BLOCK_SIZE as u64 + 1),
-            (0, u64::MAX),
-            (u64::MAX, 0),
-        ] {
-            stat.stx_size = size;
-            stat.stx_blocks = blocks;
-            assert_eq!(
-                file_sizes(&dirfd, c"file", &stat).unwrap_err().kind(),
-                io::ErrorKind::InvalidData,
-                "size={size}, blocks={blocks}"
-            );
-        }
-    }
-
-    #[test]
-    fn file_sizes_preserve_sparse_rounded_and_preallocated_usage() {
-        let root = TempDir::new().unwrap();
-        fs::write(root.path().join("file"), []).unwrap();
-        let dirfd = open_dir(rustix::fs::CWD, root.path(), false).unwrap();
-        let mut stat =
-            rustix::fs::statx(&dirfd, c"file", AtFlags::SYMLINK_NOFOLLOW, STATX_MASK).unwrap();
-        stat.stx_blksize = 4096;
-
-        for (size, blocks) in [(1 << 40, 0), (1, 8), (0, 128)] {
-            stat.stx_size = size;
-            stat.stx_blocks = blocks;
-            assert_eq!(
-                file_sizes(&dirfd, c"file", &stat).unwrap(),
-                (size as i64, blocks as i64 * BLOCK_SIZE)
-            );
-        }
-    }
 
     #[test]
     fn only_missing_entries_are_ignored() {
@@ -991,14 +707,6 @@ mod tests {
         assert_eq!(dir.stats.size, 4096, "counted once, not twice");
         assert_eq!(dir.stats.usage, first.stats.usage + own_blocks(root.path()));
         assert_eq!(dir.stats.items, 3, "both names are still items");
-    }
-
-    #[test]
-    fn hard_link_identity_includes_the_device() {
-        let links = IdentitySet::new();
-        assert!(links.insert((1, 42)));
-        assert!(links.insert((2, 42)));
-        assert!(!links.insert((1, 42)));
     }
 
     #[test]
