@@ -370,7 +370,8 @@ impl Dir {
     }
 }
 
-/// Compares entries by field, then by natural name order.
+/// Compares entries by field, then by natural name order. Names that this order
+/// does not separate, such as `1` and `01`, must not depend on the scan either.
 fn compare(a: &Entry<'_>, b: &Entry<'_>, by: SortBy) -> Ordering {
     let primary = match by {
         SortBy::Usage => a.stats.usage.cmp(&b.stats.usage),
@@ -379,7 +380,9 @@ fn compare(a: &Entry<'_>, b: &Entry<'_>, by: SortBy) -> Ordering {
         SortBy::Mtime => a.stats.mtime.cmp(&b.stats.mtime),
         SortBy::Name => Ordering::Equal,
     };
-    primary.then_with(|| natural_order(&a.name, &b.name))
+    primary
+        .then_with(|| natural_order(&a.name, &b.name))
+        .then_with(|| a.fs_name.cmp(b.fs_name))
 }
 
 /// Orders names like `natord::compare`, without decoding their common beginning.
@@ -418,6 +421,18 @@ mod tests {
                 assert_eq!(natural_order(a, b), natord::compare(a, b), "{a:?} {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_order_of_equal_entries_does_not_depend_on_insertion() {
+        let names = ["1", "01", "a b", "ab", "a  b"];
+        let sorted = |names: &mut dyn Iterator<Item = &&str>| -> Vec<String> {
+            let mut dir = Dir::new("root");
+            names.for_each(|name| dir.push_file(name, Stats::file(1, 1, 0)));
+            let entries = dir.sorted(SortBy::Usage, Order::Descending);
+            entries.into_iter().map(|e| e.name.into_owned()).collect()
+        };
+        assert_eq!(sorted(&mut names.iter()), sorted(&mut names.iter().rev()));
     }
 
     #[test]

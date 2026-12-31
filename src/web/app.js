@@ -1,6 +1,6 @@
 "use strict";
 
-// Names of the numbers in `Kind`, in src/web.rs.
+// Names of the numbers in `Kind`, in src/web/view.rs.
 const KINDS = ["Binaries", "Source code", "Archives", "Documents and data", "Media", "Other"];
 
 // Pixels a tile needs to be worth drawing, and a folder to show its contents.
@@ -27,7 +27,9 @@ let picked = null; // The selected file.
 let requests = 0;
 
 const unfolded = new Set(); // Folders unfolded in the tree.
-const branches = new Map(); // Their contents, once received.
+const branches = new Map(); // Their contents, once received, by `branchKey`.
+/** The contents of a folder depend on what sizes and type are shown. */
+const branchKey = (id) => `${id} ${apparent} ${kind}`;
 const tiles = new Map(); // What is on the screen, by key.
 const rows = new Map();
 
@@ -38,7 +40,8 @@ function size(bytes) {
     ? [1000, ["B", "kB", "MB", "GB", "TB", "PB"]]
     : [1024, ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]];
   let unit = 0;
-  while (Math.abs(bytes) >= base && unit < units.length - 1) {
+  // The number is rounded to one decimal: 1023.95 KiB is 1.0 MiB.
+  while (Math.abs(bytes) >= base - 0.05 && unit < units.length - 1) {
     bytes /= base;
     unit++;
   }
@@ -126,7 +129,6 @@ async function open(id, { from = null, pick = null, remember = true } = {}) {
   apparent = view.apparent;
   picked = pick;
   largest = null;
-  if (same) branches.clear(); // The sizes or the type changed.
   if (remember && !same) history.pushState({ id }, "");
   $("warning").hidden = !view.incomplete;
   $("warning").textContent = "Some folders could not be read, so these totals are too low.";
@@ -330,12 +332,13 @@ function setTab(name) {
 /** Asks for the contents of the unfolded folders that are among `entries`. */
 async function loadBranches(entries) {
   await Promise.all(entries.filter((entry) => unfolded.has(entry.id)).map(async ({ id }) => {
-    if (!branches.has(id)) {
+    const key = branchKey(id);
+    if (!branches.has(key)) {
       const parameters = { id, tiles: 1, apparent };
       if (kind !== null) parameters.kind = kind;
-      branches.set(id, adopt((await source("view", parameters)).dir));
+      branches.set(key, adopt((await source("view", parameters)).dir));
     }
-    await loadBranches(branches.get(id).children);
+    await loadBranches(branches.get(key).children);
   }));
 }
 
@@ -388,7 +391,7 @@ function branch(folder, level) {
   const whole = shown(folder);
   const entries = ranked(folder.children);
   const nodes = entries.slice(0, 200).flatMap((entry) => {
-    const contents = unfolded.has(entry.id) && branches.get(entry.id);
+    const contents = unfolded.has(entry.id) && branches.get(branchKey(entry.id));
     const button = row(entry, whole, whole, level);
     button.setAttribute("role", "treeitem");
     button.setAttribute("aria-level", level + 1);

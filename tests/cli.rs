@@ -163,6 +163,17 @@ fn worker_counts_do_not_change_the_result() {
 }
 
 #[test]
+fn worker_counts_do_not_change_which_equal_files_are_listed() {
+    let root = TempDir::new().unwrap();
+    for index in 0..300 {
+        write(root.path().join(format!("file{index}")), 1);
+    }
+    let path = root.path().to_str().unwrap();
+    let sequential = stdout(&["-n", "--top", "9", "--sequential", path]);
+    assert_eq!(stdout(&["-n", "--top", "9", path]), sequential);
+}
+
+#[test]
 fn a_report_round_trips_through_a_file_and_stdin() {
     let root = fixture();
     let path = root.path().to_str().unwrap();
@@ -216,6 +227,16 @@ fn failures_are_reported_on_stderr_with_a_failure_status() {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
         assert!(output.stderr.starts_with(b"rdu: "), "{args:?}");
+    }
+    let path = root.path().to_str().unwrap();
+    for args in [
+        &["-n", missing][..],
+        &["-n", "-f", missing],
+        &["-n", "-X", missing, path],
+        &["-o", &format!("{missing}/report"), path],
+    ] {
+        let error = String::from_utf8(rdu(args).stderr).unwrap();
+        assert!(error.contains(missing), "{args:?}: {error}");
     }
     assert_eq!(rdu(&["--no-such-option"]).status.code(), Some(2));
 }

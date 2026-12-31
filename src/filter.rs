@@ -97,7 +97,9 @@ pub fn split_patterns(list: &str) -> Vec<&str> {
     let mut patterns = Vec::new();
     let mut start = 0;
     let mut nesting = 0usize;
-    let mut in_class = false;
+    // Classes can contain classes, and a class can start with a literal `]`.
+    let mut classes = 0usize;
+    let mut class_start = 0;
     let mut escaped = false;
     for (index, ch) in list.char_indices() {
         if escaped {
@@ -106,9 +108,13 @@ pub fn split_patterns(list: &str) -> Vec<&str> {
         }
         match ch {
             '\\' => escaped = true,
-            '[' => in_class = true,
-            ']' => in_class = false,
-            _ if in_class => {}
+            '[' => {
+                classes += 1;
+                class_start = index + 1;
+            }
+            ']' if matches!(&list[class_start..index], "" | "^") => {}
+            ']' => classes = classes.saturating_sub(1),
+            _ if classes > 0 => {}
             '(' | '{' => nesting += 1,
             ')' | '}' => nesting = nesting.saturating_sub(1),
             ',' if nesting == 0 => {
@@ -248,6 +254,11 @@ mod tests {
             ("(a,b|c),[x,(],d", vec!["(a,b|c)", "[x,(]", "d"]),
             (r"a\,b,c", vec![r"a\,b", "c"]),
             ("one", vec!["one"]),
+            ("[[:digit:],]x,b", vec!["[[:digit:],]x", "b"]),
+            ("[],],b", vec!["[],]", "b"]),
+            ("[^],],b", vec!["[^],]", "b"]),
+            ("[^^],b", vec!["[^^]", "b"]),
+            ("],b", vec!["]", "b"]),
         ] {
             assert_eq!(split_patterns(list), expected, "{list}");
         }
