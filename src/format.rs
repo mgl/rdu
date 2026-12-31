@@ -33,8 +33,9 @@ impl SizeFormat {
     }
 }
 
-const BINARY_UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
-const SI_UNITS: [&str; 6] = ["kB", "MB", "GB", "TB", "PB", "EB"];
+const BINARY_UNITS: [&str; 6] = [" KiB", " MiB", " GiB", " TiB", " PiB", " EiB"];
+const SI_UNITS: [&str; 6] = [" kB", " MB", " GB", " TB", " PB", " EB"];
+const COUNT_UNITS: [&str; 3] = ["k", "M", "G"];
 
 /// Formats a byte count, preserving negative values.
 pub fn format_size(size: i64, format: SizeFormat) -> String {
@@ -43,37 +44,29 @@ pub fn format_size(size: i64, format: SizeFormat) -> String {
         SizeFormat::Fixed { divisor, suffix } => {
             format!("{:.1}{suffix}", size as f64 / divisor)
         }
-        SizeFormat::Binary => scale(size, 1024.0, &BINARY_UNITS),
-        SizeFormat::Si => scale(size, 1000.0, &SI_UNITS),
+        SizeFormat::Binary => scale(size, 1024.0, " B", &BINARY_UNITS),
+        SizeFormat::Si => scale(size, 1000.0, " B", &SI_UNITS),
     }
-}
-
-fn scale(size: i64, base: f64, units: &[&str; 6]) -> String {
-    let value = size as f64;
-    let magnitude = value.abs();
-    if magnitude < base {
-        return format!("{size} B");
-    }
-
-    let mut divisor = base;
-    for (i, unit) in units.iter().enumerate() {
-        let next = divisor * base;
-        if magnitude < next || i + 1 == units.len() {
-            return format!("{:.1} {unit}", value / divisor);
-        }
-        divisor = next;
-    }
-    unreachable!("the loop always returns on its last iteration")
 }
 
 /// Formats an item count compactly: `1.5k`, `2.3M`, `4.1G`.
 pub fn format_count(count: i64) -> String {
-    match count {
-        c if c >= 1_000_000_000 => format!("{:.1}G", c as f64 / 1e9),
-        c if c >= 1_000_000 => format!("{:.1}M", c as f64 / 1e6),
-        c if c >= 1_000 => format!("{:.1}k", c as f64 / 1e3),
-        c => c.to_string(),
+    scale(count, 1000.0, "", &COUNT_UNITS)
+}
+
+/// Uses the first unit that keeps the rounded number below `base`.
+fn scale(value: i64, base: f64, unscaled: &str, units: &[&str]) -> String {
+    let mut scaled = value as f64;
+    if scaled.abs() < base {
+        return format!("{value}{unscaled}");
     }
+    let mut unit = 0;
+    scaled /= base;
+    while unit + 1 < units.len() && (scaled.abs() * 10.0).round() >= base * 10.0 {
+        scaled /= base;
+        unit += 1;
+    }
+    format!("{scaled:.1}{}", units[unit])
 }
 
 /// Formats a number with thousands separators, for progress lines.
@@ -139,6 +132,8 @@ mod tests {
             (1023, SizeFormat::Binary, "1023 B"),
             (1024, SizeFormat::Binary, "1.0 KiB"),
             (1536, SizeFormat::Binary, "1.5 KiB"),
+            (1_048_524, SizeFormat::Binary, "1023.9 KiB"),
+            (1_048_575, SizeFormat::Binary, "1.0 MiB"),
             (1024 * 1024, SizeFormat::Binary, "1.0 MiB"),
             (1024i64.pow(3), SizeFormat::Binary, "1.0 GiB"),
             (1024i64.pow(4), SizeFormat::Binary, "1.0 TiB"),
@@ -147,7 +142,10 @@ mod tests {
             (-2048, SizeFormat::Binary, "-2.0 KiB"),
             (999, SizeFormat::Si, "999 B"),
             (1000, SizeFormat::Si, "1.0 kB"),
+            (999_949, SizeFormat::Si, "999.9 kB"),
+            (999_950, SizeFormat::Si, "1.0 MB"),
             (1_500_000, SizeFormat::Si, "1.5 MB"),
+            (i64::MAX, SizeFormat::Si, "9.2 EB"),
             (1_000_000_000, SizeFormat::Si, "1.0 GB"),
             (4096, SizeFormat::Raw, "4096"),
         ];
@@ -173,8 +171,10 @@ mod tests {
     fn counts_and_numbers() {
         assert_eq!(format_count(999), "999");
         assert_eq!(format_count(1500), "1.5k");
+        assert_eq!(format_count(999_999), "1.0M");
         assert_eq!(format_count(2_500_000), "2.5M");
         assert_eq!(format_count(3_100_000_000), "3.1G");
+        assert_eq!(format_count(5_000_000_000_000), "5000.0G");
 
         assert_eq!(format_number(0), "0");
         assert_eq!(format_number(999), "999");

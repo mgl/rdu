@@ -141,15 +141,15 @@ fn open_browser(url: &str) {
 }
 
 /// Commands that open a page, by preference. `version` describes the kernel.
+/// `BROWSER` can hold more than a command, so the others remain a fallback.
 fn browsers<'a>(chosen: Option<&'a str>, version: &str) -> Vec<&'a str> {
-    match chosen.filter(|program| !program.is_empty()) {
-        Some(program) => vec![program],
+    let mut programs: Vec<_> = chosen.into_iter().filter(|name| !name.is_empty()).collect();
+    if version.to_lowercase().contains("microsoft") {
         // Under WSL, the browser is on Windows.
-        None if version.to_lowercase().contains("microsoft") => {
-            vec!["explorer.exe", "/mnt/c/Windows/explorer.exe", "xdg-open"]
-        }
-        None => vec!["xdg-open"],
+        programs.extend(["explorer.exe", "/mnt/c/Windows/explorer.exe"]);
     }
+    programs.push("xdg-open");
+    programs
 }
 
 #[cfg(test)]
@@ -229,6 +229,9 @@ mod tests {
         assert_eq!(browsers(None, wsl)[0], "explorer.exe");
         assert_eq!(browsers(None, "Linux version 7.0"), ["xdg-open"]);
         assert_eq!(browsers(Some(""), "Linux version 7.0"), ["xdg-open"]);
-        assert_eq!(browsers(Some("firefox"), wsl), ["firefox"]);
+        assert_eq!(
+            browsers(Some("firefox"), wsl)[..2],
+            ["firefox", "explorer.exe"]
+        );
     }
 }

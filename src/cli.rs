@@ -158,6 +158,11 @@ pub struct Cli {
     pub web: bool,
 }
 
+/// Names the file that an error is about.
+pub fn about(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
+    move |err| io::Error::new(err.kind(), format!("{}: {err}", path.display()))
+}
+
 impl Cli {
     /// Returns whether interactive output should be used.
     pub fn interactive(&self) -> bool {
@@ -185,7 +190,9 @@ impl Cli {
             one_filesystem: self.no_cross,
         };
         let workers = self.workers();
-        Ok(move |progress: &Progress| scan::run(&root, &filters, options, progress, workers))
+        Ok(move |progress: &Progress| {
+            scan::run(&root, &filters, options, progress, workers).map_err(about(&root))
+        })
     }
 
     fn workers(&self) -> usize {
@@ -217,7 +224,7 @@ impl Cli {
             .map(str::to_owned)
             .collect();
         if let Some(path) = &self.ignore_from {
-            let lines = std::fs::read_to_string(path)?;
+            let lines = std::fs::read_to_string(path).map_err(about(path))?;
             let lines = lines.lines().map(str::trim).filter(|line| !line.is_empty());
             patterns.extend(lines.map(str::to_owned));
         }

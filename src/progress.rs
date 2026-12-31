@@ -43,7 +43,8 @@ fn report_progress(progress: &Progress, done: &AtomicBool) {
         let current = progress.current_dir();
         let _ = write!(
             stderr,
-            "\r\u{1b}[K {} {} items, {} — {}",
+            // Without wrapping, a narrow terminal still shows a single line.
+            "\r\u{1b}[K\u{1b}[?7l {} {} items, {} — {}\u{1b}[?7h",
             SPINNER[frame % SPINNER.len()],
             format_number(progress.items()),
             format_size(progress.usage(), SizeFormat::Binary),

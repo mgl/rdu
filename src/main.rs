@@ -16,11 +16,12 @@ mod web;
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, BufWriter, IsTerminal, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
 
-use cli::Cli;
+use cli::{Cli, about};
 use format::escape_name;
 use output::Printer;
 use scan::Progress;
@@ -88,7 +89,10 @@ fn report_outcome(cli: &Cli) -> ExitCode {
 fn run(cli: &Cli) -> Fallible {
     let (tree, rescan) = match &cli.input_file {
         Some(path) if path == "-" => (report::import(io::stdin().lock())?, None),
-        Some(path) => (report::import(File::open(path)?)?, None),
+        Some(path) => {
+            let tree = File::open(path).and_then(report::import);
+            (tree.map_err(about(Path::new(path)))?, None)
+        }
         None => {
             let scan = cli.scanner()?;
             let tree = progress::with_progress(cli.no_progress, &scan)?;
@@ -128,11 +132,9 @@ fn run(cli: &Cli) -> Fallible {
         if destination == "-" {
             write_report(&tree, &mut out, attributes)?;
         } else {
-            write_report(
-                &tree,
-                BufWriter::new(File::create(destination)?),
-                attributes,
-            )?;
+            File::create(destination)
+                .and_then(|file| write_report(&tree, BufWriter::new(file), attributes))
+                .map_err(about(Path::new(destination)))?;
         }
         return ensure_complete(tree.stats.flag);
     }

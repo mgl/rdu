@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::ffi::OsStr;
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::format::{SizeFormat, escape_name, format_count, format_size};
@@ -15,7 +17,7 @@ const ORANGE: &str = "\u{1b}[33;1m";
 const RED: &str = "\u{1b}[31;1m";
 
 /// Width of the size column before color codes.
-const SIZE_WIDTH: usize = 9;
+const SIZE_WIDTH: usize = 10;
 const COUNT_WIDTH: usize = 11;
 
 pub struct Printer<W> {
@@ -186,14 +188,30 @@ fn visit(
                 let size = entry.stats.shown_size(apparent);
                 if heap.len() < n {
                     heap.push((Reverse(size), path.join(entry.fs_name)));
-                } else if let Some((Reverse(smallest), _)) = heap.peek()
-                    && size > *smallest
+                } else if let Some((Reverse(smallest), last)) = heap.peek()
+                    && (size > *smallest
+                        || size == *smallest && is_before(path, entry.fs_name, last))
                 {
                     heap.pop();
                     heap.push((Reverse(size), path.join(entry.fs_name)));
                 }
             }
         }
+    }
+}
+
+/// Whether `name` in `directory` sorts before `other`, without joining them. All
+/// the files of a tree can have the same size, so this must be quick.
+fn is_before(directory: &Path, name: &OsStr, other: &Path) -> bool {
+    let (above, below) = (
+        directory.as_os_str().as_bytes(),
+        other.as_os_str().as_bytes(),
+    );
+    match below.strip_prefix(above) {
+        Some(rest) if above.ends_with(b"/") => Path::new(name) < Path::new(OsStr::from_bytes(rest)),
+        // The first component decides, as `name` is not a directory.
+        Some([b'/', rest @ ..]) => Path::new(name) < Path::new(OsStr::from_bytes(rest)),
+        _ => directory < other,
     }
 }
 
@@ -257,6 +275,39 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].ends_with("/tmp/sample/sub/huge.bin"), "{out}");
         assert!(lines[1].ends_with("/tmp/sample/sub/medium.bin"), "{out}");
+    }
+
+    #[test]
+    fn top_keeps_the_first_paths_among_equal_sizes() {
+        let mut dir = Dir::new("/r");
+        for name in ["d", "b", "e", "a", "c"] {
+            dir.push_file(name, Stats::file(1, 1, 0));
+        }
+        let mut sub = Dir::new("aa");
+        sub.push_file("z", Stats::file(1, 1, 0));
+        dir.push_dir(sub);
+        let largest: Vec<_> = largest_files(&dir, 3, false)
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        assert_eq!(largest, ["/r/a", "/r/aa/z", "/r/b"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn unjoined_paths_compare_like_joined_ones() {
+        let directories = ["/", "/a", "/a/b", "/ab", "/a b"].map(Path::new);
+        let names = ["a", "b", "a b", "ab", "-"];
+        for directory in directories {
+            for name in names {
+                let joined = directory.join(name);
+                for other in directories {
+                    for other in names.map(|name| other.join(name)) {
+                        let before = is_before(directory, OsStr::new(name), &other);
+                        assert_eq!(before, joined < other, "{joined:?} {other:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -330,7 +381,7 @@ mod tests {
         assert!(out.contains(BLUE), "directories are coloured");
         assert!(out.contains(ORANGE), "sizes are coloured");
         assert!(
-            out.contains(&format!("{ORANGE}  1.0 MiB{RESET}")),
+            out.contains(&format!("{ORANGE}   1.0 MiB{RESET}")),
             "{out:?}"
         );
     }
