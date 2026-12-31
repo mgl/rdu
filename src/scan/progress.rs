@@ -1,8 +1,8 @@
 //! Live counters of a scan.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 /// Live counters for the progress line, updated by every worker.
 #[derive(Debug)]
@@ -10,7 +10,9 @@ pub struct Progress {
     pub items: AtomicI64,
     pub usage: AtomicI64,
     current: Mutex<PathBuf>,
-    pub enabled: bool,
+    /// Whether `current` has been shown, so that a worker should replace it.
+    shown: AtomicBool,
+    enabled: bool,
 }
 
 impl Progress {
@@ -19,6 +21,7 @@ impl Progress {
             items: AtomicI64::default(),
             usage: AtomicI64::default(),
             current: Mutex::default(),
+            shown: AtomicBool::new(true),
             enabled,
         }
     }
@@ -32,12 +35,19 @@ impl Progress {
     }
 
     pub fn current_dir(&self) -> PathBuf {
-        self.current.lock().expect("progress mutex").clone()
+        let current = self.current.lock().expect("progress mutex").clone();
+        self.shown.store(true, Ordering::Relaxed);
+        current
     }
 
-    pub fn enter(&self, path: &Path) {
-        if self.enabled {
-            *self.current.lock().expect("progress mutex") = path.to_path_buf();
+    /// Reports the directory being read. Its path is only built for the few
+    /// directories that will be shown.
+    pub fn enter(&self, path: impl FnOnce() -> PathBuf) {
+        if self.enabled
+            && self.shown.load(Ordering::Relaxed)
+            && self.shown.swap(false, Ordering::Relaxed)
+        {
+            *self.current.lock().expect("progress mutex") = path();
         }
     }
 
@@ -62,5 +72,22 @@ impl Progress {
 impl Default for Progress {
     fn default() -> Self {
         Self::new(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_is_only_built_after_the_last_one_was_shown() {
+        let progress = Progress::new(true);
+        progress.enter(|| "first".into());
+        progress.enter(|| unreachable!("the first path was not shown yet"));
+        assert_eq!(progress.current_dir(), PathBuf::from("first"));
+        progress.enter(|| "second".into());
+        assert_eq!(progress.current_dir(), PathBuf::from("second"));
+
+        Progress::default().enter(|| unreachable!("nothing shows it"));
     }
 }

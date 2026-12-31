@@ -51,26 +51,41 @@ struct Open {
     parent: Option<(Arc<Node>, usize)>,
     depth: u32,
     dirfd: OwnedFd,
-    /// Path used by progress or path filters.
+    identity: Identity,
+    /// Path matched by filters, when there are some.
     path: Option<PathBuf>,
     listing: Listing,
 }
 
 impl Open {
-    /// Path below the scan root, each component NUL-terminated.
-    fn location(&self) -> Vec<u8> {
+    /// Names from the scan root, which is left out, to this directory.
+    fn names(&self) -> Vec<&CStr> {
         let mut names = Vec::new();
         let mut open = self;
         while let Some((parent, slot)) = &open.parent {
             open = &parent.open;
             names.push(open.listing.name(open.listing.subdirs[*slot].name));
         }
+        names.reverse();
         names
-            .iter()
-            .rev()
-            .flat_map(|name| name.to_bytes_with_nul())
-            .copied()
-            .collect()
+    }
+
+    /// Path below the scan root, each component NUL-terminated.
+    fn location(&self) -> Vec<u8> {
+        let names = self.names().into_iter();
+        names.flat_map(CStr::to_bytes_with_nul).copied().collect()
+    }
+
+    /// Whether this is the directory `identity`, or is inside it.
+    fn is_within(&self, identity: Identity) -> bool {
+        let mut open = self;
+        while open.identity != identity {
+            let Some((parent, _)) = &open.parent else {
+                return false;
+            };
+            open = &parent.open;
+        }
+        true
     }
 }
 
@@ -107,6 +122,7 @@ enum Task {
 
 /// Scan state shared by all workers.
 struct Walk<'a> {
+    root_path: &'a Path,
     filters: &'a Filters,
     options: Options,
     progress: &'a Progress,
@@ -147,12 +163,13 @@ fn run_once(
     let dirfd = open_dir(rustix::fs::CWD, root, true)?;
     let stat = stat_dir(&dirfd)?;
 
-    let walk = Walk::new(filters, options, progress, workers, &stat);
+    let walk = Walk::new(root, filters, options, progress, workers, &stat);
     let open = Open {
         parent: None,
         depth: 0,
         dirfd,
-        path: Some(root.to_path_buf()),
+        identity: identity(&stat),
+        path: filters.needs_path().then(|| root.to_path_buf()),
         listing: Listing::default(),
     };
     let start = Task::Root(Box::new((open, walk.new_dir(root.as_os_str(), &stat))));
@@ -174,6 +191,7 @@ fn run_once(
 
 impl<'a> Walk<'a> {
     fn new(
+        root_path: &'a Path,
         filters: &'a Filters,
         options: Options,
         progress: &'a Progress,
@@ -183,6 +201,7 @@ impl<'a> Walk<'a> {
         let visited_dirs = IdentitySet::new();
         visited_dirs.insert(identity(root));
         Self {
+            root_path,
             filters,
             options,
             progress,
@@ -272,11 +291,7 @@ impl<'a> Walk<'a> {
     ) -> io::Result<Option<(Open, Dir)>> {
         let open = &parent.open;
         let name = open.listing.name(open.listing.subdirs[slot].name);
-        let path = open
-            .path
-            .as_deref()
-            .filter(|_| self.progress.enabled || self.filters.needs_path())
-            .map(|path| path.join(os_str(name)));
+        let path = open.path.as_deref().map(|path| path.join(os_str(name)));
         if self
             .filters
             .skip_dir(os_str(name), path.as_deref().unwrap_or(Path::new("")))
@@ -293,9 +308,14 @@ impl<'a> Walk<'a> {
         if self.crosses(&stat) {
             return Ok(None);
         }
-        if !self.visited_dirs.insert(identity(&stat)) {
-            // Which path owns the directory must not depend on scheduling.
-            self.duplicate_dirs.store(true, Ordering::Relaxed);
+        let identity = identity(&stat);
+        if !self.visited_dirs.insert(identity) {
+            // Which path owns the directory must not depend on scheduling. A
+            // directory mounted inside itself always belongs to the outer path:
+            // WSL does this with the root, in /mnt/wslg/distro.
+            if !open.is_within(identity) {
+                self.duplicate_dirs.store(true, Ordering::Relaxed);
+            }
             return Ok(None);
         }
 
@@ -303,6 +323,7 @@ impl<'a> Walk<'a> {
             parent: Some((parent.clone(), slot)),
             depth,
             dirfd,
+            identity,
             path,
             listing: Listing::default(),
         };
@@ -311,9 +332,12 @@ impl<'a> Walk<'a> {
 
     /// Reads a directory, queues its work, and returns without waiting.
     fn read(&self, mut open: Open, mut dir: Dir, spawner: &Spawner<'_, Task>) {
-        if let Some(path) = &open.path {
-            self.progress.enter(path);
-        }
+        self.progress.enter(|| {
+            let names = open.names().into_iter().map(os_str);
+            std::iter::once(self.root_path.as_os_str())
+                .chain(names)
+                .collect()
+        });
         let Ok(listing) = read_listing(&open.dirfd, self.filters) else {
             return self.publish(open.parent, unreadable(dir));
         };
@@ -370,6 +394,7 @@ impl<'a> Walk<'a> {
             dir.reserve_files(files.len(), bytes);
         }
         let mut sightings = Vec::new();
+        let mut usage = 0;
         for &file in files {
             let name = open.listing.name(file);
             let (mut stats, shared) = match unless_missing(self.stat_file(&open.dirfd, name)) {
@@ -395,7 +420,7 @@ impl<'a> Walk<'a> {
                 }
             }
             if stats.flag != Flag::HardLink {
-                self.progress.add_usage(stats.usage);
+                usage += stats.usage;
             }
             if store {
                 dir.push_file(os_str(name), stats);
@@ -403,6 +428,7 @@ impl<'a> Walk<'a> {
                 dir.stats.add(&stats);
             }
         }
+        self.progress.add_usage(usage);
         if let Some(shared) = &self.shared
             && !sightings.is_empty()
         {
@@ -491,13 +517,19 @@ impl Node {
     /// Merges the results once all of them have arrived.
     fn finish(&self) -> Dir {
         let mut dir = std::mem::take(&mut *self.dir.lock().expect("directory"));
+        let (mut children, mut parts) = (Vec::new(), Vec::new());
         for slot in &self.results {
             match slot.lock().expect("result slot").take() {
-                Some(Outcome::Child(child)) => dir.push_dir(*child),
-                Some(Outcome::Part(part)) => dir.append(*part),
+                Some(Outcome::Child(child)) => children.push(child),
+                Some(Outcome::Part(part)) => parts.push(*part),
                 Some(Outcome::Totals(totals)) => dir.stats.add(&totals),
                 None => {}
             }
+        }
+        dir.append(parts);
+        dir.dirs.reserve_exact(children.len());
+        for child in children {
+            dir.push_dir(*child);
         }
         dir.finish(self.open.listing.count);
         dir
@@ -556,7 +588,7 @@ mod tests {
             one_filesystem: true,
             ..Options::default()
         };
-        let mut walk = Walk::new(&filters, options, &progress, 1, &stat);
+        let mut walk = Walk::new(root.path(), &filters, options, &progress, 1, &stat);
         assert!(walk.stat_file(&dirfd, c"big").unwrap().is_some());
         assert!(walk.stat_file(&dirfd, c"nested").unwrap().is_none());
         assert!(walk.stat_file(&dirfd, c"missing").is_err());
@@ -1081,6 +1113,94 @@ mod tests {
     }
 
     #[test]
+    fn only_a_directory_met_outside_itself_needs_a_sequential_scan() {
+        let root = TempDir::new().unwrap();
+        fs::create_dir_all(root.path().join("outer/inner")).unwrap();
+        let (filters, progress) = (Filters::default(), Progress::default());
+        let open = |path: &Path| {
+            let dirfd = open_dir(rustix::fs::CWD, path, false).unwrap();
+            let stat = stat_dir(&dirfd).unwrap();
+            (dirfd, stat)
+        };
+        let (_, inner) = open(&root.path().join("outer/inner"));
+        let (_, other) = open(root.path());
+
+        // `inner` was met before: as `outer` itself, above it, or elsewhere.
+        for (above, outer, needed) in [
+            (&other, &inner, false),
+            (&inner, &other, false),
+            (&other, &other, true),
+        ] {
+            let (_, stat) = open(root.path());
+            let walk = Walk::new(
+                root.path(),
+                &filters,
+                Options::default(),
+                &progress,
+                4,
+                &stat,
+            );
+            walk.visited_dirs.insert(identity(&inner));
+            let node = |parent, path: &Path, seen_as| {
+                let (dirfd, _) = open(path);
+                let listing = read_listing(&dirfd, &filters).unwrap();
+                Arc::new(Node {
+                    open: Open {
+                        parent,
+                        depth: 0,
+                        dirfd,
+                        identity: identity(seen_as),
+                        path: None,
+                        listing,
+                    },
+                    dir: Mutex::default(),
+                    results: Box::default(),
+                    pending: AtomicUsize::new(0),
+                })
+            };
+            let above = node(None, root.path(), above);
+            let outer = node(Some((above, 0)), &root.path().join("outer"), outer);
+            let opened = walk.open_subdir(&outer, 0, OsStr::new("inner")).unwrap();
+            assert!(opened.is_none(), "a directory is only read once");
+            assert_eq!(walk.duplicate_dirs.into_inner(), needed);
+        }
+    }
+
+    #[test]
+    fn progress_shows_the_whole_path_of_a_directory() {
+        let root = TempDir::new().unwrap();
+        fs::create_dir_all(root.path().join("a/b")).unwrap();
+        let progress = Progress::new(true);
+        let options = Options::default();
+        run(root.path(), &Filters::default(), options, &progress, 1).unwrap();
+        assert_eq!(progress.current_dir(), root.path());
+
+        let (dirfd, filters) = (
+            open_dir(rustix::fs::CWD, root.path(), false).unwrap(),
+            Filters::default(),
+        );
+        let stat = stat_dir(&dirfd).unwrap();
+        let walk = Walk::new(root.path(), &filters, options, &progress, 1, &stat);
+        let open = Open {
+            parent: None,
+            depth: 0,
+            identity: identity(&stat),
+            path: None,
+            listing: read_listing(&dirfd, &filters).unwrap(),
+            dirfd,
+        };
+        let parent = Arc::new(Node {
+            open,
+            dir: Mutex::default(),
+            results: Box::new([Mutex::default()]),
+            pending: AtomicUsize::new(1),
+        });
+        let task = Task::Subdir { parent, slot: 0 };
+        pool::run(1, task, |task, spawner| walk.execute(task, spawner));
+        assert_eq!(progress.current_dir(), root.path().join("a"));
+    }
+
+    #[test]
     fn entries_of_unknown_type_are_resolved_when_visited() {
         let root = fixture();
         let options = Options::default();
@@ -1092,7 +1212,7 @@ mod tests {
             let progress = Progress::default();
             let dirfd = open_dir(rustix::fs::CWD, root.path(), false).unwrap();
             let stat = stat_dir(&dirfd).unwrap();
-            let walk = Walk::new(filters, options, &progress, 1, &stat);
+            let walk = Walk::new(root.path(), filters, options, &progress, 1, &stat);
 
             // Some filesystems leave every type to `statx`.
             let mut listing = read_listing(&dirfd, &Filters::default()).unwrap();
@@ -1112,7 +1232,8 @@ mod tests {
                     parent: None,
                     depth: 0,
                     dirfd,
-                    path: Some(root.path().to_path_buf()),
+                    identity: identity(&stat),
+                    path: None,
                     listing,
                 },
                 dir: Mutex::new(walk.new_dir(root.path().as_os_str(), &stat)),
