@@ -24,7 +24,6 @@ src/progress.rs: delete ! in report_progress
 src/progress.rs: replace += with *= in report_progress
 src/progress.rs: replace += with -= in report_progress
 src/progress.rs: replace report_progress with ()
-src/scan/inode.rs: replace * with +
 src/scan/inode.rs: replace * with + in file_sizes
 src/scan/inode.rs: replace * with + in file_sizes
 src/scan/inode.rs: replace * with / in file_sizes
@@ -36,6 +35,7 @@ src/scan/inode.rs: replace | with & in open_dir
 src/scan/inode.rs: replace | with & in open_dir
 src/scan/inode.rs: replace |= with &= in file_sizes
 src/scan/inode.rs: replace |= with &= in open_dir
+src/scan/listing.rs: replace * with +
 src/scan/mod.rs: replace && with || in Walk<'a>::read
 src/scan/mod.rs: replace && with || in Walk<'a>::read
 src/scan/mod.rs: replace && with || in run
