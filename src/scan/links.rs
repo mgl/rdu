@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::Identity;
+use super::inode::Identity;
 use crate::tree::{Correction, Dir, Flag, Stats};
 
 /// One name of a shared inode, found while reading a directory.
