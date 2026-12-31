@@ -16,6 +16,9 @@ pub const EMPTY_DIR_SIZE: i64 = 512;
 /// must be bounded.
 pub const MAX_DEPTH: usize = 16_384;
 
+/// Longest file name in a tree. Linux allows 255 bytes.
+pub const MAX_NAME: usize = u16::MAX as usize;
+
 /// Per-item status shown in the leftmost output column.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Flag {
@@ -146,14 +149,23 @@ impl Correction {
 }
 
 /// A stored file. Its name is a range of the owning [`Dir`]'s name pool.
+///
+/// Trees hold millions of these, so they only have what a file needs of [`Stats`].
 #[derive(Clone, Debug)]
 struct FileRecord {
-    stats: Stats,
+    size: i64,
+    usage: i64,
+    mtime: i64,
     name_start: u32,
-    name_len: u32,
+    name_len: u16,
+    flag: Flag,
 }
 
 impl FileRecord {
+    fn stats(&self) -> Stats {
+        Stats::file(self.size, self.usage, self.mtime).with_flag(self.flag)
+    }
+
     fn name<'a>(&self, names: &'a [u8]) -> &'a [u8] {
         &names[self.name_start as usize..][..self.name_len as usize]
     }
@@ -260,9 +272,12 @@ impl Dir {
         self.stats.add(&stats);
         let name = name.as_ref().as_bytes();
         self.files.push(FileRecord {
-            stats,
+            size: stats.size,
+            usage: stats.usage,
+            mtime: stats.mtime,
             name_start: self.names.len() as u32,
-            name_len: name.len() as u32,
+            name_len: name.len().try_into().expect("a name of at most 64 KiB"),
+            flag: stats.flag,
         });
         self.names.extend_from_slice(name);
     }
@@ -273,16 +288,22 @@ impl Dir {
         self.dirs.push(child);
     }
 
-    /// Moves in the totals and files of `part`, a piece of this same directory.
-    pub fn append(&mut self, part: Dir) {
-        self.stats.add(&part.stats);
-        let offset = self.names.len() as u32;
-        self.names.extend_from_slice(&part.names);
-        self.files
-            .extend(part.files.into_iter().map(|file| FileRecord {
-                name_start: file.name_start + offset,
-                ..file
-            }));
+    /// Moves in the totals and files of `parts`, pieces of this same directory.
+    pub fn append(&mut self, parts: Vec<Dir>) {
+        self.reserve_files(
+            parts.iter().map(|part| part.files.len()).sum(),
+            parts.iter().map(|part| part.names.len()).sum(),
+        );
+        for part in parts {
+            self.stats.add(&part.stats);
+            let offset = self.names.len() as u32;
+            self.names.extend_from_slice(&part.names);
+            self.files
+                .extend(part.files.into_iter().map(|file| FileRecord {
+                    name_start: file.name_start + offset,
+                    ..file
+                }));
+        }
     }
 
     /// Moves shared-file charges between the names of an inode.
@@ -304,7 +325,7 @@ impl Dir {
                 let flags: HashMap<&[u8], Flag> = here.iter().map(|c| (&*c.name, c.flag)).collect();
                 for file in &mut dir.files {
                     if let Some(&flag) = flags.get(file.name(&dir.names)) {
-                        file.stats.flag = flag;
+                        file.flag = flag;
                     }
                 }
             }
@@ -347,7 +368,7 @@ impl Dir {
             Entry {
                 name: fs_name.to_string_lossy(),
                 fs_name,
-                stats: file.stats,
+                stats: file.stats(),
                 dir_index: None,
                 dir: None,
             }
@@ -481,6 +502,11 @@ mod tests {
     }
 
     #[test]
+    fn file_records_stay_small() {
+        assert_eq!(size_of::<FileRecord>(), 32);
+    }
+
+    #[test]
     fn stats_accumulate_as_children_are_added() {
         let dir = dir_with_two_files();
         assert_eq!(dir.stats.size, 400);
@@ -549,7 +575,7 @@ mod tests {
         part.push_file("c.txt", Stats::file(1, 2, 30));
         part.push_file("link", Stats::file(8, 8, 0).with_flag(Flag::HardLink));
         part.stats.mark_child_unreadable();
-        dir.append(part);
+        dir.append(vec![part]);
 
         let names: Vec<_> = dir.entries().map(|entry| entry.name).collect();
         assert_eq!(names, ["b.txt", "a.txt", "c.txt", "link"]);

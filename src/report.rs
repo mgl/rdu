@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
-use crate::tree::{Dir, Flag, MAX_DEPTH, Stats};
+use crate::tree::{Dir, Flag, MAX_DEPTH, MAX_NAME, Stats};
 
 /// Optional fields emitted by an export.
 #[derive(Debug, Clone, Copy, Default)]
@@ -338,6 +338,9 @@ fn check_child(dir: &Dir, name: &OsStr, stats: &Stats) -> Result<(), String> {
             "an imported child name must be exactly one normal relative path component".into(),
         );
     }
+    if name.len() > MAX_NAME {
+        return Err(format!("an imported name is longer than {MAX_NAME} bytes"));
+    }
 
     let (size, usage) = match stats.flag {
         Flag::HardLink => (0, 0),
@@ -509,6 +512,15 @@ mod tests {
     fn repeated_hard_links_do_not_overflow_the_totals() {
         let document = br#"[1,2,{},[{"name":"/root"},{"name":"a","asize":9223372036854775807},{"name":"b","asize":1,"hlnkc":true}]]"#;
         assert!(import(document.as_slice()).is_ok());
+    }
+
+    #[test]
+    fn names_too_long_for_a_tree_are_rejected() {
+        for (length, accepted) in [(MAX_NAME, true), (MAX_NAME + 1, false)] {
+            let name = "x".repeat(length);
+            let document = format!(r#"[1,2,{{}},[{{"name":"/"}},{{"name":"{name}"}}]]"#);
+            assert_eq!(import(document.as_bytes()).is_ok(), accepted);
+        }
     }
 
     #[test]
